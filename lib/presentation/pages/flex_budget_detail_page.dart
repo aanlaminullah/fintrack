@@ -6,9 +6,15 @@ import 'package:intl/intl.dart';
 
 import '../../domain/entities/category.dart';
 import '../../core/utils/app_icons.dart';
+import '../../core/utils/budget_calculator.dart';
+import '../providers/carryover_provider.dart';
+import '../providers/category_budget_transfer_provider.dart';
 import '../providers/category_provider.dart';
 import '../providers/flex_budget_provider.dart';
 import '../providers/transaction_provider.dart';
+import '../providers/wallet_provider.dart';
+import '../providers/wallet_transfer_provider.dart';
+import '../widgets/carryover_settlement_banner.dart';
 import '../widgets/transaction_item.dart';
 
 // --- Provider Lokal untuk Filter Kategori Flex ---
@@ -59,6 +65,8 @@ class FlexBudgetDetailPage extends ConsumerWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
+            const CarryoverSettlementBanner(),
+
             // --- 1. KARTU UTAMA FLEX ---
             Container(
               padding: const EdgeInsets.all(20),
@@ -195,6 +203,29 @@ class FlexBudgetDetailPage extends ConsumerWidget {
                       ),
                     ],
                   ),
+                  if (flexState.deficitCarryover > 0 ||
+                      flexState.surplusCarryoverAdded > 0 ||
+                      flexState.regularTransferOutDeduction > 0) ...[
+                    const Divider(height: 20),
+                    if (flexState.surplusCarryoverAdded > 0)
+                      _buildAdjustmentInfoRow(
+                        'Termasuk sisa saldo bulan lalu',
+                        '+ ${_formatRupiah(flexState.surplusCarryoverAdded)}',
+                        Colors.teal,
+                      ),
+                    if (flexState.deficitCarryover > 0)
+                      _buildAdjustmentInfoRow(
+                        'Terpotong defisit bulan lalu',
+                        '- ${_formatRupiah(flexState.deficitCarryover)}',
+                        Colors.red,
+                      ),
+                    if (flexState.regularTransferOutDeduction > 0)
+                      _buildAdjustmentInfoRow(
+                        'Transfer keluar ke wallet lain',
+                        '- ${_formatRupiah(flexState.regularTransferOutDeduction)}',
+                        Colors.orange[800]!,
+                      ),
+                  ],
                 ],
               ),
             ),
@@ -256,11 +287,12 @@ class FlexBudgetDetailPage extends ConsumerWidget {
   ) {
     final transactionState = ref.watch(transactionListProvider);
     final selectedCategoryId = ref.watch(flexBudgetCategoryFilterProvider);
+    final effectiveSummaries = ref.watch(effectiveCategoryBudgetsProvider);
 
-    // Ambil ID kategori yang PUNYA budget (Fixed) -> Agar tidak masuk flex
-    final budgetedCategoryIds = allCategories
-        .where((c) => c.type == 'expense' && c.budget > 0)
-        .map((c) => c.id)
+    // Ambil ID kategori yang PUNYA effective budget > 0 (Fixed) -> Agar tidak masuk flex
+    final budgetedCategoryIds = effectiveSummaries.values
+        .where((s) => s.effectiveBudget > 0 && s.category.id != null)
+        .map((s) => s.category.id!)
         .toSet();
 
     return transactionState.when(
@@ -481,7 +513,125 @@ class FlexBudgetDetailPage extends ConsumerWidget {
     List<String> selectedIncomeIds,
   ) {
     final transactionState = ref.watch(transactionListProvider);
+    final carryover = ref.watch(walletCarryoverProvider);
+    final walletTransfers = ref.watch(walletTransferListProvider).value ?? [];
+    final excludedTransferInIds = ref.watch(flexExcludedTransferInProvider);
+    final currentWallet = ref.watch(selectedWalletProvider);
     final now = DateTime.now();
+
+    final List<Widget> specialRows = [];
+
+    if (carryover.unsettledCarryover > 0) {
+      specialRows.add(
+        CheckboxListTile(
+          title: const Text('Sisa Saldo Bulan Lalu (Carryover)'),
+          subtitle: const Text('Saldo bersih yang belum dialokasikan'),
+          secondary: Text(
+            _formatRupiah(carryover.unsettledCarryover),
+            style: const TextStyle(
+              fontWeight: FontWeight.bold,
+              color: Colors.teal,
+            ),
+          ),
+          value: carryover.isFlexCarryoverEnabled,
+          activeColor: Colors.teal,
+          onChanged: (val) async {
+            if (val == true) {
+              await ref
+                  .read(carryoverSettlementProvider.notifier)
+                  .settleAsFlex(carryover.unsettledCarryover);
+            } else {
+              await ref
+                  .read(carryoverSettlementProvider.notifier)
+                  .clearSettlementForCurrentMonth();
+            }
+          },
+        ),
+      );
+    }
+
+    if (carryover.deficitCarryover > 0) {
+      specialRows.add(
+        ListTile(
+          leading: const Icon(Icons.warning_amber_rounded, color: Colors.red),
+          title: const Text(
+            'Defisit Bulan Lalu',
+            style: TextStyle(color: Colors.red, fontWeight: FontWeight.w600),
+          ),
+          subtitle: const Text('Otomatis memotong Flex Budget bulan ini'),
+          trailing: Text(
+            '- ${_formatRupiah(carryover.deficitCarryover)}',
+            style: const TextStyle(
+              fontWeight: FontWeight.bold,
+              color: Colors.red,
+            ),
+          ),
+        ),
+      );
+    }
+
+    if (currentWallet?.id != null) {
+      final incomingTransfers = walletTransfers
+          .where(
+            (tr) =>
+                tr.toWalletId == currentWallet!.id &&
+                BudgetCalculator.isSameMonth(tr.date, now),
+          )
+          .toList();
+      for (final tr in incomingTransfers) {
+        if (tr.toBudgetMode == 'flex') {
+          final isChecked = !excludedTransferInIds.contains(tr.id.toString());
+          specialRows.add(
+            CheckboxListTile(
+              title: Text(
+                'Transfer dari ${tr.fromWallet?.name ?? 'Wallet Lain'}',
+              ),
+              subtitle: Text(
+                '${DateFormat('dd MMM').format(tr.date)} • Alokasi: Flex Budget${tr.note != null ? ' • ${tr.note}' : ''}',
+              ),
+              secondary: Text(
+                _formatRupiah(tr.amount),
+                style: const TextStyle(
+                  fontWeight: FontWeight.bold,
+                  color: Colors.indigo,
+                ),
+              ),
+              value: isChecked,
+              activeColor: Colors.teal,
+              onChanged: (val) {
+                if (tr.id != null) {
+                  ref
+                      .read(flexExcludedTransferInProvider.notifier)
+                      .setIncluded(tr.id.toString(), val ?? true);
+                }
+              },
+            ),
+          );
+        } else {
+          final targetDesc = tr.toBudgetMode == 'category'
+              ? 'Dialokasikan ke Kategori ${tr.toCategory?.name ?? '-'}'
+              : 'Saldo saja (tidak masuk anggaran)';
+          specialRows.add(
+            ListTile(
+              leading: const Icon(Icons.swap_horiz, color: Colors.indigo),
+              title: Text(
+                'Transfer dari ${tr.fromWallet?.name ?? 'Wallet Lain'}',
+              ),
+              subtitle: Text(
+                '${DateFormat('dd MMM').format(tr.date)} • $targetDesc',
+              ),
+              trailing: Text(
+                _formatRupiah(tr.amount),
+                style: TextStyle(
+                  fontWeight: FontWeight.bold,
+                  color: Colors.grey[600],
+                ),
+              ),
+            ),
+          );
+        }
+      }
+    }
 
     return transactionState.when(
       data: (transactions) {
@@ -498,7 +648,7 @@ class FlexBudgetDetailPage extends ConsumerWidget {
           return t.type == 'income' && isMonthMatch;
         }).toList();
 
-        if (incomeTransactions.isEmpty) {
+        if (incomeTransactions.isEmpty && specialRows.isEmpty) {
           return [
             const Padding(
               padding: EdgeInsets.all(16.0),
@@ -513,7 +663,7 @@ class FlexBudgetDetailPage extends ConsumerWidget {
         // Sort by date descending
         incomeTransactions.sort((a, b) => b.date.compareTo(a.date));
 
-        return incomeTransactions.map((t) {
+        final txRows = incomeTransactions.map((t) {
           final category = allCategories.firstWhere(
             (c) => c.id == t.categoryId,
             orElse: () => const Category(
@@ -559,6 +709,7 @@ class FlexBudgetDetailPage extends ConsumerWidget {
                   },
           );
         }).toList();
+        return [...specialRows, ...txRows];
       },
       loading: () => [
         const Center(
@@ -569,6 +720,26 @@ class FlexBudgetDetailPage extends ConsumerWidget {
         ),
       ],
       error: (_, __) => [const SizedBox.shrink()],
+    );
+  }
+
+  Widget _buildAdjustmentInfoRow(String label, String value, Color color) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 4),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        children: [
+          Text(label, style: TextStyle(fontSize: 12, color: Colors.grey[700])),
+          Text(
+            value,
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.bold,
+              color: color,
+            ),
+          ),
+        ],
+      ),
     );
   }
 

@@ -6,8 +6,12 @@ import '../providers/transaction_provider.dart';
 import '../providers/chart_provider.dart';
 import '../providers/category_provider.dart';
 import '../providers/wallet_provider.dart'; // Import Wallet Provider
+import '../providers/wallet_transfer_provider.dart';
+import '../providers/category_budget_transfer_provider.dart';
+import '../providers/carryover_provider.dart';
 import '../providers/funding_source_provider.dart';
 import '../providers/funding_source_transfer_provider.dart';
+import '../../core/utils/currency_formatter.dart';
 
 // Import Widgets & Pages
 import '../widgets/summary_card.dart';
@@ -31,8 +35,11 @@ import '../../core/services/report_service.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'dart:typed_data';
 import 'wallet_list_page.dart'; // Tambahkan ini di deretan import
+import 'wallet_transfer_page.dart';
 import 'funding_source_list_page.dart';
 import 'funding_source_transfer_page.dart';
+import 'auto_backup_settings_page.dart';
+import '../providers/auto_backup_provider.dart';
 
 class DashboardPage extends ConsumerStatefulWidget {
   const DashboardPage({super.key});
@@ -49,10 +56,13 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
   @override
   void initState() {
     super.initState();
-    // Load wallet pertama kali saat aplikasi dibuka
-    Future.microtask(
-      () => ref.read(selectedWalletProvider.notifier).loadInitial(),
-    );
+    // Load wallet dan cek backup otomatis saat aplikasi dibuka
+    Future.microtask(() async {
+      await ref.read(selectedWalletProvider.notifier).loadInitial();
+      if (mounted) {
+        ref.read(autoBackupProvider.notifier).checkAndTriggerAutoBackup();
+      }
+    });
   }
 
   @override
@@ -65,6 +75,7 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
   Widget build(BuildContext context) {
     final summaryState = ref.watch(dashboardSummaryProvider);
     final transactionListState = ref.watch(transactionListProvider);
+    final activityListState = ref.watch(walletActivityListProvider);
     final categoryListState = ref.watch(categoryListProvider);
 
     // Data Wallet untuk Dropdown
@@ -156,6 +167,21 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
                     ),
                     _buildModernMenuItem(
                       context,
+                      title: 'Transfer Antar Wallet',
+                      icon: Icons.compare_arrows,
+                      color: Colors.blue,
+                      onTap: () {
+                        Navigator.pop(context);
+                        Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                            builder: (_) => const WalletTransferPage(),
+                          ),
+                        );
+                      },
+                    ),
+                    _buildModernMenuItem(
+                      context,
                       title: 'Kelola Sumber Dana',
                       icon: Icons.savings_outlined,
                       color: Colors.purple,
@@ -187,6 +213,21 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
                     const SizedBox(height: 10),
                     const Divider(),
                     const SizedBox(height: 10),
+                    _buildModernMenuItem(
+                      context,
+                      title: 'Backup Otomatis',
+                      icon: Icons.cloud_sync,
+                      color: Colors.teal,
+                      onTap: () {
+                        Navigator.pop(context);
+                        Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                            builder: (_) => const AutoBackupSettingsPage(),
+                          ),
+                        );
+                      },
+                    ),
                     _buildModernMenuItem(
                       context,
                       title: 'Backup Data (Export)',
@@ -308,6 +349,10 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
           ref.invalidate(dashboardChartProvider);
           ref.invalidate(monthlyChartProvider);
           ref.invalidate(walletListProvider); // Refresh wallet juga
+          ref.invalidate(walletTransferListProvider);
+          ref.invalidate(walletBalancesProvider);
+          ref.invalidate(categoryBudgetTransferListProvider);
+          ref.invalidate(carryoverSettlementProvider);
           ref.invalidate(fundingSourceListProvider);
           ref.invalidate(fundingSourceBalancesProvider);
         },
@@ -340,6 +385,14 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
                           totalBalance: data['total'] ?? 0,
                           income: data['income'] ?? 0,
                           expense: data['expense'] ?? 0,
+                          onTransferTap: () {
+                            Navigator.push(
+                              context,
+                              MaterialPageRoute(
+                                builder: (_) => const WalletTransferPage(),
+                              ),
+                            );
+                          },
                         ),
                         loading: () =>
                             const Center(child: CircularProgressIndicator()),
@@ -437,10 +490,10 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
 
                 const SizedBox(height: 10),
 
-                // LIST TRANSAKSI
-                transactionListState.when(
-                  data: (transactions) {
-                    if (transactions.isEmpty) {
+                // LIST TRANSAKSI & MUTASI WALLET
+                activityListState.when(
+                  data: (activities) {
+                    if (activities.isEmpty) {
                       return Center(
                         child: Column(
                           mainAxisAlignment: MainAxisAlignment.center,
@@ -461,13 +514,100 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
                         ),
                       );
                     }
-                    final recentTransactions = transactions.take(5).toList();
+                    final recentActivities = activities.take(5).toList();
                     return ListView.builder(
                       shrinkWrap: true,
                       physics: const NeverScrollableScrollPhysics(),
-                      itemCount: recentTransactions.length,
+                      itemCount: recentActivities.length,
                       itemBuilder: (context, index) {
-                        final transaction = recentTransactions[index];
+                        final item = recentActivities[index];
+                        if (item.isTransfer) {
+                          final tr = item.walletTransfer!;
+                          final isIncoming = item.isIncomingTransfer;
+                          final peerName = isIncoming
+                              ? (tr.fromWallet?.name ?? 'Wallet Lain')
+                              : (tr.toWallet?.name ?? 'Wallet Lain');
+                          return Card(
+                            elevation: 0,
+                            color: Colors.white,
+                            margin: const EdgeInsets.symmetric(vertical: 6),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(16),
+                              side: BorderSide(color: Colors.grey.shade100),
+                            ),
+                            child: ListTile(
+                              onTap: () {
+                                Navigator.push(
+                                  context,
+                                  MaterialPageRoute(
+                                    builder: (_) => WalletTransferPage(
+                                      transferToEdit: tr,
+                                    ),
+                                  ),
+                                );
+                              },
+                              contentPadding: const EdgeInsets.symmetric(
+                                horizontal: 16,
+                                vertical: 8,
+                              ),
+                              leading: Container(
+                                padding: const EdgeInsets.all(10),
+                                decoration: BoxDecoration(
+                                  color: Colors.indigo.withValues(alpha: 0.1),
+                                  shape: BoxShape.circle,
+                                ),
+                                child: const Icon(
+                                  Icons.swap_horiz,
+                                  color: Colors.indigo,
+                                ),
+                              ),
+                              title: Text(
+                                isIncoming
+                                    ? 'Transfer dari $peerName'
+                                    : 'Transfer ke $peerName',
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.bold,
+                                  fontSize: 15,
+                                ),
+                              ),
+                              subtitle: Text(
+                                tr.note?.isNotEmpty == true
+                                    ? tr.note!
+                                    : 'Transfer Antar Wallet',
+                                style: TextStyle(
+                                  color: Colors.grey[600],
+                                  fontSize: 12,
+                                ),
+                              ),
+                              trailing: Column(
+                                crossAxisAlignment: CrossAxisAlignment.end,
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  Text(
+                                    '${isIncoming ? '+' : '-'} ${formatRupiah(tr.amount)}',
+                                    style: TextStyle(
+                                      color: isIncoming
+                                          ? Colors.green[700]
+                                          : Colors.indigo[700],
+                                      fontWeight: FontWeight.bold,
+                                      fontSize: 14,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 4),
+                                  Text(
+                                    formatDate(tr.date),
+                                    style: TextStyle(
+                                      color: Colors.grey[400],
+                                      fontSize: 10,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          );
+                        }
+
+                        final transaction = item.transaction!;
                         return InkWell(
                           onTap: () {
                             Navigator.push(
@@ -1036,7 +1176,11 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
           // 2. Muat ulang wallet awal dan refresh seluruh provider
           await ref.read(selectedWalletProvider.notifier).loadInitial();
           ref.invalidate(walletListProvider);
+          ref.invalidate(walletTransferListProvider);
+          ref.invalidate(walletBalancesProvider);
           ref.invalidate(categoryListProvider);
+          ref.invalidate(categoryBudgetTransferListProvider);
+          ref.invalidate(carryoverSettlementProvider);
           ref.invalidate(transactionListProvider);
           ref.invalidate(dashboardSummaryProvider);
           ref.invalidate(fundingSourceListProvider);

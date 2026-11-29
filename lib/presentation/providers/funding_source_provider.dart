@@ -2,6 +2,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../data/datasources/local/database_helper.dart';
 import '../../domain/entities/funding_source.dart';
 import 'transaction_provider.dart';
+import 'wallet_transfer_provider.dart';
 
 // 1. Provider List Semua Sumber Dana
 final fundingSourceListProvider =
@@ -59,13 +60,14 @@ class FundingSourceListNotifier extends AsyncNotifier<List<FundingSource>> {
 }
 
 // 2. Provider Saldo Berjalan Tiap Sumber Dana
-// Hitung: saldo_awal + income - expense - transfer_keluar + transfer_masuk
+// Hitung: saldo_awal + income - expense - transfer_keluar + transfer_masuk (+ mutasi funding source di wallet_transfers)
 final fundingSourceBalancesProvider = FutureProvider<Map<int, int>>((
   ref,
 ) async {
-  // Ikut refresh saat ada transaksi baru atau funding source berubah
+  // Ikut refresh saat ada transaksi baru, funding source berubah, atau transfer antar wallet
   ref.watch(fundingSourceListProvider);
   ref.watch(transactionListProvider);
+  ref.watch(walletTransferListProvider);
 
   final db = await DatabaseHelper.instance.database;
   final result = await db.rawQuery('''
@@ -76,6 +78,18 @@ final fundingSourceBalancesProvider = FutureProvider<Map<int, int>>((
         - COALESCE((SELECT SUM(amount) FROM transactions WHERE funding_source_id = fs.id AND type = 'expense'), 0)
         - COALESCE((SELECT SUM(amount) FROM funding_source_transfers WHERE from_source_id = fs.id), 0)
         + COALESCE((SELECT SUM(amount) FROM funding_source_transfers WHERE to_source_id = fs.id), 0)
+        - COALESCE((
+            SELECT SUM(amount) FROM wallet_transfers
+            WHERE from_funding_source_id = fs.id
+              AND to_funding_source_id IS NOT NULL
+              AND from_funding_source_id != to_funding_source_id
+          ), 0)
+        + COALESCE((
+            SELECT SUM(amount) FROM wallet_transfers
+            WHERE to_funding_source_id = fs.id
+              AND from_funding_source_id IS NOT NULL
+              AND from_funding_source_id != to_funding_source_id
+          ), 0)
         AS current_balance
     FROM funding_sources fs
   ''');
@@ -198,7 +212,60 @@ final fundingSourceHistoryProvider =
         );
       });
 
-      final all = [...txItems, ...outItems, ...inItems];
+      // d. Transfer antar wallet yang juga memindahkan sumber dana ini
+      final walletOutResult = await db.rawQuery(
+        '''
+    SELECT wt.amount, wt.date, wt.note, fs_to.name as to_source_name, w_to.name as to_wallet_name
+    FROM wallet_transfers wt
+    LEFT JOIN funding_sources fs_to ON wt.to_funding_source_id = fs_to.id
+    LEFT JOIN wallets w_to ON wt.to_wallet_id = w_to.id
+    WHERE wt.from_funding_source_id = ?
+      AND wt.to_funding_source_id IS NOT NULL
+      AND wt.from_funding_source_id != wt.to_funding_source_id
+    ''',
+        [sourceId],
+      );
+
+      final walletOutItems = walletOutResult.map((row) {
+        return FundingSourceHistoryItem(
+          date: DateTime.parse(row['date'] as String),
+          title: 'Transfer Wallet ke ${row['to_wallet_name'] ?? '-'} (${row['to_source_name'] ?? '-'})',
+          subtitle: (row['note'] as String?) ?? 'Transfer antar wallet',
+          amount: -(row['amount'] as int),
+          kind: 'transfer_out',
+        );
+      });
+
+      final walletInResult = await db.rawQuery(
+        '''
+    SELECT wt.amount, wt.date, wt.note, fs_from.name as from_source_name, w_from.name as from_wallet_name
+    FROM wallet_transfers wt
+    LEFT JOIN funding_sources fs_from ON wt.from_funding_source_id = fs_from.id
+    LEFT JOIN wallets w_from ON wt.from_wallet_id = w_from.id
+    WHERE wt.to_funding_source_id = ?
+      AND wt.from_funding_source_id IS NOT NULL
+      AND wt.from_funding_source_id != wt.to_funding_source_id
+    ''',
+        [sourceId],
+      );
+
+      final walletInItems = walletInResult.map((row) {
+        return FundingSourceHistoryItem(
+          date: DateTime.parse(row['date'] as String),
+          title: 'Transfer Wallet dari ${row['from_wallet_name'] ?? '-'} (${row['from_source_name'] ?? '-'})',
+          subtitle: (row['note'] as String?) ?? 'Transfer antar wallet',
+          amount: row['amount'] as int,
+          kind: 'transfer_in',
+        );
+      });
+
+      final all = [
+        ...txItems,
+        ...outItems,
+        ...inItems,
+        ...walletOutItems,
+        ...walletInItems,
+      ];
       all.sort((a, b) => b.date.compareTo(a.date));
       return all;
     });

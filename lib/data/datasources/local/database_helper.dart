@@ -7,8 +7,8 @@ class DatabaseHelper {
   static final DatabaseHelper instance = DatabaseHelper._init();
   static Database? _database;
 
-  // VERSI DB 7 (Fix: transaksi lama tidak dipaksa punya Sumber Dana)
-  static const int _dbVersion = 7;
+  // VERSI DB 9 (Wallet Transfer Destination Budget Allocation)
+  static const int _dbVersion = 9;
 
   DatabaseHelper._init();
 
@@ -155,6 +155,82 @@ class DatabaseHelper {
         );
       } catch (_) {}
     }
+    // Migrasi Versi 8 (Wallet Transfers, Category Budget Transfers, Carryover Settlements)
+    if (oldVersion < 8) {
+      await _createV8Tables(db);
+    }
+    // Migrasi Versi 9 (Kolom alokasi anggaran tujuan pada wallet_transfers)
+    if (oldVersion < 9) {
+      try {
+        await db.execute(
+          "ALTER TABLE wallet_transfers ADD COLUMN to_budget_mode TEXT DEFAULT 'flex'",
+        );
+      } catch (_) {}
+      try {
+        await db.execute(
+          'ALTER TABLE wallet_transfers ADD COLUMN to_category_id INTEGER REFERENCES categories(id) ON DELETE SET NULL',
+        );
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _createV8Tables(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS wallet_transfers (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        from_wallet_id INTEGER NOT NULL REFERENCES wallets(id) ON DELETE CASCADE,
+        to_wallet_id INTEGER NOT NULL REFERENCES wallets(id) ON DELETE CASCADE,
+        from_funding_source_id INTEGER REFERENCES funding_sources(id) ON DELETE SET NULL,
+        to_funding_source_id INTEGER REFERENCES funding_sources(id) ON DELETE SET NULL,
+        amount INTEGER NOT NULL,
+        date TEXT NOT NULL,
+        note TEXT,
+        is_carryover_settlement INTEGER DEFAULT 0,
+        to_budget_mode TEXT DEFAULT 'flex',
+        to_category_id INTEGER REFERENCES categories(id) ON DELETE SET NULL
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS category_budget_transfers (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        wallet_id INTEGER NOT NULL REFERENCES wallets(id) ON DELETE CASCADE,
+        from_category_id INTEGER NOT NULL REFERENCES categories(id) ON DELETE CASCADE,
+        to_category_id INTEGER NOT NULL REFERENCES categories(id) ON DELETE CASCADE,
+        amount INTEGER NOT NULL,
+        date TEXT NOT NULL,
+        note TEXT
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS carryover_settlements (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        wallet_id INTEGER NOT NULL REFERENCES wallets(id) ON DELETE CASCADE,
+        year INTEGER NOT NULL,
+        month INTEGER NOT NULL,
+        action TEXT NOT NULL,
+        amount INTEGER NOT NULL,
+        wallet_transfer_id INTEGER REFERENCES wallet_transfers(id) ON DELETE CASCADE,
+        created_at TEXT NOT NULL
+      )
+    ''');
+
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_wallet_transfers_from ON wallet_transfers(from_wallet_id)',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_wallet_transfers_to ON wallet_transfers(to_wallet_id)',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_wallet_transfers_date ON wallet_transfers(date)',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_cat_budget_transfers_wallet_date ON category_budget_transfers(wallet_id, date)',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_carryover_wallet_period ON carryover_settlements(wallet_id, year, month)',
+    );
   }
 
   Future _createDB(Database db, int version) async {
@@ -224,6 +300,9 @@ class DatabaseHelper {
         note $textNullable
       )
     ''');
+
+    // 6. Tabel Fitur v8 (Wallet Transfers, Category Budget Transfers, Carryover Settlements)
+    await _createV8Tables(db);
 
     await _seedWalletsAndCategories(db);
     await _seedFundingSources(db);

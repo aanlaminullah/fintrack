@@ -3,6 +3,7 @@ import '../../data/datasources/local/database_helper.dart';
 import '../../domain/entities/funding_source.dart';
 import '../../domain/entities/funding_source_transfer.dart';
 import 'funding_source_provider.dart';
+import 'auto_backup_provider.dart';
 
 final fundingSourceTransferListProvider =
     AsyncNotifierProvider<
@@ -72,6 +73,7 @@ class FundingSourceTransferListNotifier
 
     state = AsyncValue.data(await _fetchTransfers());
     ref.invalidate(fundingSourceBalancesProvider);
+    ref.read(autoBackupProvider.notifier).recordTransactionActivity();
   }
 
   Future<void> deleteTransfer(int id) async {
@@ -83,5 +85,6 @@ class FundingSourceTransferListNotifier
     );
     state = AsyncValue.data(await _fetchTransfers());
     ref.invalidate(fundingSourceBalancesProvider);
+    ref.read(autoBackupProvider.notifier).recordTransactionActivity();
   }
 }

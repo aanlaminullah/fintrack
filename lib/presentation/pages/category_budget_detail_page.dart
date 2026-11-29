@@ -4,10 +4,16 @@ import 'package:intl/intl.dart';
 
 import '../../domain/entities/category.dart';
 import '../../core/utils/app_icons.dart';
+import '../../core/utils/budget_calculator.dart';
+import '../../core/utils/currency_formatter.dart' as fmt;
+import '../providers/category_budget_transfer_provider.dart';
 import '../providers/transaction_provider.dart';
 import '../providers/category_provider.dart';
+import '../providers/wallet_provider.dart';
+import '../providers/wallet_transfer_provider.dart';
 import '../widgets/transaction_item.dart';
 import '../providers/usecase_providers.dart';
+import 'category_budget_transfer_page.dart';
 
 class CategoryBudgetDetailPage extends ConsumerWidget {
   final Category category;
@@ -19,12 +25,19 @@ class CategoryBudgetDetailPage extends ConsumerWidget {
     // Kita listen ke categoryListProvider untuk mendapatkan update terbaru dari kategori ini
     // (misal jika user toggle bulanan/mingguan di halaman ini)
     final categoryListState = ref.watch(categoryListProvider);
+    final effectiveSummaries = ref.watch(effectiveCategoryBudgetsProvider);
     final currentCategory =
         categoryListState.value?.cast<Category>().firstWhere(
           (c) => c.id == category.id,
           orElse: () => category,
         ) ??
         category;
+    final summary = currentCategory.id != null
+        ? effectiveSummaries[currentCategory.id!]
+        : null;
+    final transfersAsync = ref.watch(categoryBudgetTransferListProvider);
+    final walletTransfersAsync = ref.watch(walletTransferListProvider);
+    final currentWallet = ref.watch(selectedWalletProvider);
 
     return Scaffold(
       backgroundColor: Colors.grey[50],
@@ -34,6 +47,24 @@ class CategoryBudgetDetailPage extends ConsumerWidget {
         foregroundColor: Colors.black,
         elevation: 0,
         centerTitle: true,
+        actions: [
+          IconButton(
+            tooltip: 'Transfer Anggaran',
+            icon: const Icon(Icons.swap_horiz),
+            onPressed: () {
+              final hasRem = (summary?.remaining ?? 0) > 0;
+              Navigator.push(
+                context,
+                MaterialPageRoute(
+                  builder: (_) => CategoryBudgetTransferPage(
+                    initialFromCategory: hasRem ? currentCategory : null,
+                    initialToCategory: hasRem ? null : currentCategory,
+                  ),
+                ),
+              );
+            },
+          ),
+        ],
       ),
       body: SingleChildScrollView(
         padding: const EdgeInsets.all(16),
@@ -41,7 +72,16 @@ class CategoryBudgetDetailPage extends ConsumerWidget {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             // --- 1. KARTU BUDGET ---
-            _buildBudgetCard(context, ref, currentCategory),
+            _buildBudgetCard(context, ref, currentCategory, summary),
+
+            // --- 1B. RINCIAN TRANSFER BUDGET KATEGORI ---
+            ..._buildBudgetTransferSection(
+              transfersAsync.value ?? [],
+              walletTransfersAsync.value ?? [],
+              currentCategory,
+              currentWallet?.id,
+              currentWallet?.isMonthly ?? true,
+            ),
 
             const SizedBox(height: 24),
 
@@ -63,72 +103,11 @@ class CategoryBudgetDetailPage extends ConsumerWidget {
     BuildContext context,
     WidgetRef ref,
     Category category,
+    CategoryBudgetSummary? summary,
   ) {
-    final transactionState = ref.watch(transactionListProvider);
-    final transactions = transactionState.value ?? [];
-
-    final bool isWeekly = category.isWeekly;
-    final now = DateTime.now();
-    int limit = 0;
-    int expense = 0;
-
-    if (isWeekly) {
-      // --- MODE MINGGUAN ---
-      final daysInMonth = DateUtils.getDaysInMonth(now.year, now.month);
-      double rawWeekly = (category.budget / daysInMonth) * 7;
-      limit = (rawWeekly / 1000).floor() * 1000;
-
-      final startOfWeek = now.subtract(Duration(days: now.weekday - 1));
-      final endOfWeek = startOfWeek.add(const Duration(days: 6));
-
-      final start = DateTime(
-        startOfWeek.year,
-        startOfWeek.month,
-        startOfWeek.day,
-      );
-      final end = DateTime(
-        endOfWeek.year,
-        endOfWeek.month,
-        endOfWeek.day,
-        23,
-        59,
-        59,
-      );
-
-      expense = transactions
-          .where((t) {
-            DateTime tDate;
-            try {
-              tDate = t.date;
-            } catch (_) {
-              tDate = DateTime.parse(t.date.toString());
-            }
-
-            return t.categoryId == category.id &&
-                t.type == 'expense' &&
-                tDate.isAfter(start.subtract(const Duration(seconds: 1))) &&
-                tDate.isBefore(end.add(const Duration(seconds: 1)));
-          })
-          .fold(0, (sum, t) => sum + t.amount);
-    } else {
-      // --- MODE BULANAN ---
-      limit = category.budget;
-      expense = transactions
-          .where((t) {
-            DateTime tDate;
-            try {
-              tDate = t.date;
-            } catch (_) {
-              tDate = DateTime.parse(t.date.toString());
-            }
-
-            return t.categoryId == category.id &&
-                t.type == 'expense' &&
-                tDate.month == now.month &&
-                tDate.year == now.year;
-          })
-          .fold(0, (sum, t) => sum + t.amount);
-    }
+    final bool isWeekly = summary?.isWeeklyActive ?? category.isWeekly;
+    final int limit = summary?.activePeriodLimit ?? category.budget;
+    final int expense = summary?.spent ?? 0;
 
     final double percentage = limit == 0 ? 0 : expense / limit;
     final int remaining = limit - expense;
@@ -357,9 +336,131 @@ class CategoryBudgetDetailPage extends ConsumerWidget {
               ),
             ],
           ),
+          if (summary != null &&
+              (summary.transferIn > 0 || summary.transferOut > 0)) ...[
+            const Divider(height: 24),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text(
+                  'Budget Dasar: ${_formatRupiah(summary.baseBudget)}',
+                  style: TextStyle(fontSize: 12, color: Colors.grey[600]),
+                ),
+                Text(
+                  'Efektif: ${_formatRupiah(summary.effectiveBudget)}',
+                  style: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.bold,
+                    color: Colors.teal,
+                  ),
+                ),
+              ],
+            ),
+          ],
         ],
       ),
     );
+  }
+
+  List<Widget> _buildBudgetTransferSection(
+    List<dynamic> allTransfers,
+    List<dynamic> walletTransfers,
+    Category category,
+    int? walletId,
+    bool isMonthlyWallet,
+  ) {
+    final now = DateTime.now();
+    final relatedCat = allTransfers.where((tr) {
+      final matchesCat =
+          tr.fromCategoryId == category.id || tr.toCategoryId == category.id;
+      final matchesPeriod =
+          !isMonthlyWallet || BudgetCalculator.isSameMonth(tr.date, now);
+      return matchesCat && matchesPeriod;
+    }).toList();
+
+    final relatedWallet = walletTransfers.where((wt) {
+      final matchesTarget =
+          walletId != null &&
+          wt.toWalletId == walletId &&
+          wt.toBudgetMode == 'category' &&
+          wt.toCategoryId == category.id;
+      final matchesPeriod =
+          !isMonthlyWallet || BudgetCalculator.isSameMonth(wt.date, now);
+      return matchesTarget && matchesPeriod;
+    }).toList();
+
+    if (relatedCat.isEmpty && relatedWallet.isEmpty) return [];
+
+    return [
+      const SizedBox(height: 16),
+      const Text(
+        'Mutasi Transfer Anggaran',
+        style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
+      ),
+      const SizedBox(height: 8),
+      ...relatedWallet.map((wt) {
+        return Card(
+          elevation: 0,
+          margin: const EdgeInsets.only(bottom: 6),
+          shape: RoundedRectangleBorder(
+            side: BorderSide(color: Colors.grey.shade200),
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: ListTile(
+            dense: true,
+            leading: const Icon(Icons.compare_arrows, color: Colors.indigo),
+            title: Text(
+              'Transfer wallet dari ${wt.fromWallet?.name ?? '-'}',
+              style: const TextStyle(fontWeight: FontWeight.w600),
+            ),
+            subtitle: Text(
+              '${fmt.formatDate(wt.date)}${wt.note != null ? ' • ${wt.note}' : ''}',
+            ),
+            trailing: Text(
+              '+ ${fmt.formatRupiah(wt.amount)}',
+              style: const TextStyle(
+                fontWeight: FontWeight.bold,
+                color: Colors.teal,
+              ),
+            ),
+          ),
+        );
+      }),
+      ...relatedCat.map((tr) {
+        final isIn = tr.toCategoryId == category.id;
+        return Card(
+          elevation: 0,
+          margin: const EdgeInsets.only(bottom: 6),
+          shape: RoundedRectangleBorder(
+            side: BorderSide(color: Colors.grey.shade200),
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: ListTile(
+            dense: true,
+            leading: Icon(
+              Icons.swap_horiz,
+              color: isIn ? Colors.teal : Colors.orange[700],
+            ),
+            title: Text(
+              isIn
+                  ? 'Terima dari ${tr.fromCategory?.name ?? '-'}'
+                  : 'Kirim ke ${tr.toCategory?.name ?? '-'}',
+              style: const TextStyle(fontWeight: FontWeight.w600),
+            ),
+            subtitle: Text(
+              '${fmt.formatDate(tr.date)}${tr.note != null ? ' • ${tr.note}' : ''}',
+            ),
+            trailing: Text(
+              '${isIn ? '+' : '-'} ${fmt.formatRupiah(tr.amount)}',
+              style: TextStyle(
+                fontWeight: FontWeight.bold,
+                color: isIn ? Colors.teal : Colors.orange[800],
+              ),
+            ),
+          ),
+        );
+      }),
+    ];
   }
 
   Widget _buildTransactionList(WidgetRef ref, Category category) {

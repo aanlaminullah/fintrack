@@ -6,10 +6,14 @@ import '../../domain/entities/category.dart';
 import '../../domain/entities/transaction.dart';
 import '../../domain/entities/wallet.dart'; // Import Wallet
 import '../../core/utils/app_icons.dart';
+import '../../core/utils/budget_calculator.dart';
+import '../providers/category_budget_transfer_provider.dart';
 import '../providers/category_provider.dart';
 import '../providers/usecase_providers.dart';
 import '../providers/flex_budget_provider.dart'; // Provider Flex
 import '../providers/wallet_provider.dart'; // Provider Wallet
+import '../widgets/carryover_settlement_banner.dart';
+import 'category_budget_transfer_page.dart';
 import 'flex_budget_detail_page.dart'; // Halaman Detail Flex
 import 'category_budget_detail_page.dart'; // <--- Tambahkan import ini
 
@@ -31,6 +35,7 @@ class _BudgetDetailPageState extends ConsumerState<BudgetDetailPage> {
   @override
   Widget build(BuildContext context) {
     final categoryListState = ref.watch(categoryListProvider);
+    final effectiveSummaries = ref.watch(effectiveCategoryBudgetsProvider);
     final flexState = ref.watch(flexBudgetCalculationProvider);
     final currentWallet = ref.watch(selectedWalletProvider);
 
@@ -42,38 +47,58 @@ class _BudgetDetailPageState extends ConsumerState<BudgetDetailPage> {
         foregroundColor: Colors.black,
         elevation: 0,
         centerTitle: true,
+        actions: [
+          IconButton(
+            tooltip: 'Pindah Anggaran Kategori',
+            icon: const Icon(Icons.swap_horiz),
+            onPressed: () {
+              Navigator.push(
+                context,
+                MaterialPageRoute(
+                  builder: (_) => const CategoryBudgetTransferPage(),
+                ),
+              );
+            },
+          ),
+        ],
       ),
       body: categoryListState.when(
         data: (latestCategories) {
-          // Filter kategori yang punya budget
-          var budgetedCategories = latestCategories
-              .where((c) => c.budget > 0)
+          // Filter kategori yang punya effective budget > 0
+          var budgetedSummaries = latestCategories
+              .cast<Category>()
+              .where((c) => c.id != null)
+              .map((c) => effectiveSummaries[c.id!])
+              .whereType<CategoryBudgetSummary>()
+              .where((s) => s.effectiveBudget > 0)
               .toList();
 
           // Sorting ID Ascending
-          budgetedCategories.sort((a, b) => (a.id ?? 0).compareTo(b.id ?? 0));
+          budgetedSummaries.sort(
+            (a, b) => (a.category.id ?? 0).compareTo(b.category.id ?? 0),
+          );
 
           if (currentWallet == null) return const SizedBox.shrink();
 
-          // Total Item = Flex Card (1) + Kategori Fixed (n)
-          final totalItems = budgetedCategories.length + 1;
+          // Total Item = Banner Carryover (1) + Flex Card (1) + Kategori Fixed (n)
+          final totalItems = budgetedSummaries.length + 2;
 
           return ListView.builder(
             padding: const EdgeInsets.all(16),
             itemCount: totalItems,
             itemBuilder: (context, index) {
-              // --- ITEM 0: FLEX BUDGET CARD ---
               if (index == 0) {
+                return const CarryoverSettlementBanner();
+              }
+
+              // --- ITEM 1: FLEX BUDGET CARD ---
+              if (index == 1) {
                 return _buildFlexBudgetCard(context, flexState);
               }
 
               // --- ITEM LAIN: KATEGORI FIXED ---
-              final category = budgetedCategories[index - 1];
-              return _buildBudgetCard(
-                category,
-                widget.transactions,
-                currentWallet,
-              );
+              final summary = budgetedSummaries[index - 2];
+              return _buildBudgetCard(summary, currentWallet);
             },
           );
         },
@@ -220,75 +245,13 @@ class _BudgetDetailPageState extends ConsumerState<BudgetDetailPage> {
 
   // --- WIDGET BUDGET REGULER (FIXED) ---
   Widget _buildBudgetCard(
-    Category category,
-    List<Transaction> transactions,
+    CategoryBudgetSummary summary,
     Wallet wallet,
   ) {
-    final bool isWeekly = wallet.isMonthly && category.isWeekly;
-    final now = DateTime.now();
-    int limit = 0;
-    int expense = 0;
-
-    if (!wallet.isMonthly) {
-      // --- MODE TABUNGAN (AKUMULASI) ---
-      limit = category.budget;
-      expense = transactions
-          .where((t) => t.categoryId == category.id && t.type == 'expense')
-          .fold(0, (sum, t) => sum + t.amount);
-    } else if (isWeekly) {
-      // --- MODE MINGGUAN ---
-      final daysInMonth = DateUtils.getDaysInMonth(now.year, now.month);
-      double rawWeekly = (category.budget / daysInMonth) * 7;
-      limit = (rawWeekly / 1000).floor() * 1000;
-
-      final startOfWeek = now.subtract(Duration(days: now.weekday - 1));
-      final endOfWeek = startOfWeek.add(const Duration(days: 6));
-      final start = DateTime(
-        startOfWeek.year,
-        startOfWeek.month,
-        startOfWeek.day,
-      );
-      final end = DateTime(
-        endOfWeek.year,
-        endOfWeek.month,
-        endOfWeek.day,
-        23,
-        59,
-        59,
-      );
-
-      expense = transactions
-          .where((t) {
-            DateTime tDate;
-            try {
-              tDate = t.date;
-            } catch (_) {
-              tDate = DateTime.parse(t.date.toString());
-            }
-            return t.categoryId == category.id &&
-                t.type == 'expense' &&
-                tDate.isAfter(start.subtract(const Duration(seconds: 1))) &&
-                tDate.isBefore(end.add(const Duration(seconds: 1)));
-          })
-          .fold(0, (sum, t) => sum + t.amount);
-    } else {
-      // --- MODE BULANAN ---
-      limit = category.budget;
-      expense = transactions
-          .where((t) {
-            DateTime tDate;
-            try {
-              tDate = t.date;
-            } catch (_) {
-              tDate = DateTime.parse(t.date.toString());
-            }
-            return t.categoryId == category.id &&
-                t.type == 'expense' &&
-                tDate.month == now.month &&
-                tDate.year == now.year;
-          })
-          .fold(0, (sum, t) => sum + t.amount);
-    }
+    final category = summary.category;
+    final int limit = summary.activePeriodLimit;
+    final int expense = summary.spent;
+    final int netTransfer = summary.transferIn - summary.transferOut;
 
     final double percentage = limit == 0 ? 0 : expense / limit;
     final int remaining = limit - expense;
@@ -363,12 +326,28 @@ class _BudgetDetailPageState extends ConsumerState<BudgetDetailPage> {
                     const SizedBox(width: 12),
 
                     Expanded(
-                      child: Text(
-                        category.name,
-                        style: const TextStyle(
-                          fontWeight: FontWeight.bold,
-                          fontSize: 16,
-                        ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            category.name,
+                            style: const TextStyle(
+                              fontWeight: FontWeight.bold,
+                              fontSize: 16,
+                            ),
+                          ),
+                          if (netTransfer != 0)
+                            Text(
+                              'Penyesuaian transfer: ${netTransfer > 0 ? '+' : '-'}${_formatRupiah(netTransfer.abs())}',
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w600,
+                                color: netTransfer > 0
+                                    ? Colors.teal
+                                    : Colors.orange[800],
+                              ),
+                            ),
+                        ],
                       ),
                     ),
 

@@ -1,9 +1,12 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
+import '../../core/utils/currency_formatter.dart';
 import '../../domain/entities/category.dart';
 import '../../domain/entities/transaction.dart';
 import '../pages/budget_detail_page.dart';
+import '../providers/carryover_provider.dart';
+import '../providers/category_budget_transfer_provider.dart';
 import '../providers/flex_budget_provider.dart';
 import '../providers/wallet_provider.dart';
 
@@ -23,48 +26,30 @@ class BudgetSummaryWidget extends ConsumerWidget {
     final currentWallet = ref.watch(selectedWalletProvider);
     final isMonthlyWallet = currentWallet?.isMonthly ?? true;
 
-    // 1. Filter Kategori yang punya budget
-    final budgetedCategories = categories.where((c) => c.budget > 0).toList();
-
-    // Ambil Data Flex Budget
+    final effectiveSummaries = ref.watch(effectiveCategoryBudgetsProvider);
     final flexBudgetState = ref.watch(flexBudgetCalculationProvider);
+    final carryover = ref.watch(walletCarryoverProvider);
 
-    // Hitung Total Fixed Budget & Expense
-    final now = DateTime.now();
     int fixedBudget = 0;
     int fixedExpense = 0;
 
-    for (var cat in budgetedCategories) {
-      fixedBudget += cat.budget;
-
-      // Hitung expense sesuai dengan tipe dompet (Bulanan vs Akumulasi)
-      final catExpense = transactions
-          .where((t) {
-            DateTime tDate;
-            try {
-              tDate = t.date;
-            } catch (_) {
-              tDate = DateTime.parse(t.date.toString());
-            }
-
-            final isMonthMatch =
-                tDate.month == now.month && tDate.year == now.year;
-            // Jika dompet bulanan, wajib bulan ini. Jika akumulasi, abaikan filter bulan.
-            final isDateValid = isMonthlyWallet ? isMonthMatch : true;
-
-            return t.categoryId == cat.id && t.type == 'expense' && isDateValid;
-          })
-          .fold(0, (sum, t) => sum + t.amount);
-
-      fixedExpense += catExpense;
+    for (final summary in effectiveSummaries.values) {
+      if (summary.effectiveBudget > 0) {
+        fixedBudget += summary.effectiveBudget;
+        fixedExpense += summary.monthlyOrAllSpent;
+      }
     }
 
     // --- UPDATE LOGIC TOTAL: GABUNGAN FIXED + FLEX ---
     final int totalBudget = fixedBudget + flexBudgetState.limit;
     final int totalExpense = fixedExpense + flexBudgetState.used;
 
-    // Jika tidak ada budget sama sekali (dan flex 0), sembunyikan
-    if (totalBudget == 0) return const SizedBox.shrink();
+    // Jika tidak ada budget sama sekali (dan flex 0 serta tidak ada carryover), sembunyikan
+    if (totalBudget == 0 &&
+        !carryover.shouldShowSettlementBanner &&
+        carryover.deficitCarryover == 0) {
+      return const SizedBox.shrink();
+    }
 
     double percentage = totalBudget == 0 ? 0 : totalExpense / totalBudget;
     // Cap percentage max 1.0 agar tidak error render bar
@@ -198,6 +183,51 @@ class BudgetSummaryWidget extends ConsumerWidget {
                     ),
                   ],
                 ),
+                if (carryover.shouldShowSettlementBanner ||
+                    carryover.deficitCarryover > 0) ...[
+                  const SizedBox(height: 10),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 6,
+                    ),
+                    decoration: BoxDecoration(
+                      color: (carryover.deficitCarryover > 0
+                              ? Colors.red
+                              : Colors.teal)
+                          .withValues(alpha: 0.08),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(
+                          carryover.deficitCarryover > 0
+                              ? Icons.warning_amber_rounded
+                              : Icons.savings_outlined,
+                          size: 14,
+                          color: carryover.deficitCarryover > 0
+                              ? Colors.red
+                              : Colors.teal,
+                        ),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            carryover.deficitCarryover > 0
+                                ? 'Defisit bulan lalu memotong Flex: -${formatRupiah(carryover.deficitCarryover)}'
+                                : 'Sisa bulan lalu ${formatRupiah(carryover.unsettledCarryover)} belum dialokasikan (ketuk untuk atur)',
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600,
+                              color: carryover.deficitCarryover > 0
+                                  ? Colors.red[700]
+                                  : Colors.teal[800],
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
               ],
             ),
           ),

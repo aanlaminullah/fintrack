@@ -8,11 +8,16 @@ import '../../domain/entities/category.dart';
 import '../../domain/entities/transaction.dart' as entity;
 import '../../domain/entities/funding_source.dart';
 import '../providers/category_provider.dart';
+import '../providers/category_budget_transfer_provider.dart';
+import '../providers/carryover_provider.dart';
 import '../providers/transaction_provider.dart';
 import '../providers/wallet_provider.dart'; // PERBAIKAN: Import ditambahkan
+import '../providers/wallet_transfer_provider.dart';
 import '../providers/funding_source_provider.dart';
 import '../providers/flex_budget_provider.dart';
 import '../../core/utils/app_icons.dart';
+import '../../core/utils/budget_calculator.dart';
+import '../../core/utils/currency_formatter.dart';
 
 class AddTransactionPage extends ConsumerStatefulWidget {
   final entity.Transaction? transactionToEdit;
@@ -37,6 +42,7 @@ class _AddTransactionPageState extends ConsumerState<AddTransactionPage> {
   Category? _overflowCategory;
   int? _splitMainAmount;
   int? _splitOverflowAmount;
+  bool _useAutoBudgetTransfer = false;
   bool _isCategoryInitialized = false;
   bool _isAmountFocused = false;
   FundingSource? _selectedFundingSource;
@@ -144,7 +150,7 @@ class _AddTransactionPageState extends ConsumerState<AddTransactionPage> {
         return;
       }
 
-      // Jika ada split overflow aktif, simpan 2 transaksi
+      // Jika ada split overflow aktif, simpan transaksi sesuai metode yang dipilih
       if (_overflowCategory != null &&
           _splitMainAmount != null &&
           _splitOverflowAmount != null) {
@@ -156,6 +162,45 @@ class _AddTransactionPageState extends ConsumerState<AddTransactionPage> {
         return;
       }
 
+      // Cek ulang overflow jika user mengubah nominal setelah memilih kategori
+      if (widget.transactionToEdit == null && _type == 'expense') {
+        final ctx = _computeCurrentBudgetContext();
+        final remaining = _remainingForCategory(
+          _selectedCategory!,
+          ctx.summaries,
+          ctx.flexResult,
+        );
+        if (amount > remaining) {
+          final isMainFlex =
+              (ctx.summaries[_selectedCategory!.id]?.effectiveBudget ?? 0) <= 0;
+          final expenseCats = (ref.read(categoryListProvider).value ?? [])
+              .cast<Category>()
+              .where((c) => c.type == 'expense' && c.id != null)
+              .toList();
+          final resolution = await _showOverflowCategoryDialog(
+            pageContext: context,
+            overflowAmount: amount - (remaining > 0 ? remaining : 0),
+            mainCategory: _selectedCategory!,
+            isMainFlex: isMainFlex,
+            allExpenseCategories: expenseCats,
+            summaries: ctx.summaries,
+            flexBudgetRemaining: ctx.flexResult.remaining,
+          );
+          if (resolution != null) {
+            final mainAmt = remaining > 0 ? remaining : 0;
+            final overflowAmt = amount - mainAmt;
+            setState(() {
+              _overflowCategory = resolution.targetCategory;
+              _splitMainAmount = mainAmt;
+              _splitOverflowAmount = overflowAmt;
+              _useAutoBudgetTransfer = resolution.useAutoTransfer;
+            });
+            await _saveSplitTransactions(title, mainAmt, overflowAmt);
+            return;
+          }
+        }
+      }
+
       if (_type == 'expense') {
         final shouldProceed = await _checkSafetyNet(amount);
         if (!shouldProceed) return;
@@ -165,64 +210,111 @@ class _AddTransactionPageState extends ConsumerState<AddTransactionPage> {
     }
   }
 
+  ({
+    Map<int, CategoryBudgetSummary> summaries,
+    FlexBudgetResult flexResult,
+  }) _computeCurrentBudgetContext() {
+    final currentWallet = ref.read(selectedWalletProvider);
+    final categories = (ref.read(categoryListProvider).value ?? [])
+        .cast<Category>()
+        .toList();
+    final transactions = ref.read(transactionListProvider).value ?? [];
+    final budgetTransfers =
+        ref.read(categoryBudgetTransferListProvider).value ?? [];
+    final walletTransfers = ref.read(walletTransferListProvider).value ?? [];
+    final selectedIncomeIds = ref.read(flexIncomeSettingsProvider);
+    final excludedTransferInIds = ref.read(flexExcludedTransferInProvider);
+    final carryover = ref.read(walletCarryoverProvider);
+    final now = DateTime.now();
+    final excludeId = widget.transactionToEdit?.id;
+
+    final summaries = BudgetCalculator.computeEffectiveCategoryBudgets(
+      walletId: currentWallet?.id,
+      categories: categories,
+      transactions: transactions,
+      budgetTransfers: budgetTransfers,
+      walletTransfers: walletTransfers,
+      isMonthlyWallet: currentWallet?.isMonthly ?? true,
+      referenceDate: now,
+      excludeTransactionId: excludeId,
+    );
+
+    final flexResult = BudgetCalculator.computeFlexBudget(
+      walletId: currentWallet?.id ?? 0,
+      categories: categories,
+      budgetSummaries: summaries,
+      transactions: transactions,
+      walletTransfers: walletTransfers,
+      selectedIncomeIds: selectedIncomeIds,
+      excludedTransferInIds: excludedTransferInIds,
+      carryover: carryover,
+      referenceDate: now,
+      excludeTransactionId: excludeId,
+    );
+
+    return (summaries: summaries, flexResult: flexResult);
+  }
+
+  int _remainingForCategory(
+    Category category,
+    Map<int, CategoryBudgetSummary> summaries,
+    FlexBudgetResult flexResult,
+  ) {
+    final summary = category.id != null ? summaries[category.id!] : null;
+    if (summary != null && summary.effectiveBudget > 0) {
+      return summary.remaining;
+    }
+    return flexResult.remaining;
+  }
+
   Future<bool> _checkSafetyNet(int newAmount) async {
     final transactionState = ref.read(transactionListProvider);
-    final currentWallet = ref.read(
-      selectedWalletProvider,
-    ); // Sekarang Terdefinisi
-    final isMonthlyWallet = currentWallet?.isMonthly ?? true;
+    final currentWallet = ref.read(selectedWalletProvider);
 
     if (!transactionState.hasValue) return true;
 
     final allTransactions = transactionState.value!;
-    final now = DateTime.now();
+    final walletTransfers = ref.read(walletTransferListProvider).value ?? [];
+    final excludeId = widget.transactionToEdit?.id;
 
-    final activeTransactions = isMonthlyWallet
-        ? allTransactions.where((t) {
-            return t.date.month == now.month && t.date.year == now.year;
-          }).toList()
-        : allTransactions;
-
-    // 1. CEK GLOBAL
-    int totalIncome = 0;
-    int totalExpense = 0;
-
-    for (var t in activeTransactions) {
-      if (widget.transactionToEdit != null &&
-          t.id == widget.transactionToEdit!.id)
-        continue;
-
-      if (t.type == 'income')
-        totalIncome += t.amount;
-      else
-        totalExpense += t.amount;
-    }
-
-    final currentBalance = totalIncome - totalExpense;
+    // 1. CEK SALDO WALLET GLOBAL (termasuk transfer antar wallet)
+    final filteredTx = excludeId == null
+        ? allTransactions
+        : allTransactions.where((t) => t.id != excludeId).toList();
+    final currentBalance = currentWallet?.id != null
+        ? BudgetCalculator.computeSingleWalletBalance(
+            walletId: currentWallet!.id!,
+            transactions: filteredTx,
+            transfers: walletTransfers,
+          )
+        : 0;
     final balanceAfterTransaction = currentBalance - newAmount;
 
-    // 2. CEK KATEGORI
+    // 2. CEK KATEGORI (Mingguan, Bulanan/Efektif, atau Flex Budget)
     bool isOverCategory = false;
     String categoryWarning = '';
 
-    if (_selectedCategory!.budget > 0) {
-      int categoryExpense = 0;
-      // PERBAIKAN: Menggunakan activeTransactions, bukan thisMonthTransactions
-      for (var t in activeTransactions) {
-        if (widget.transactionToEdit != null &&
-            t.id == widget.transactionToEdit!.id)
-          continue;
+    final ctx = _computeCurrentBudgetContext();
+    final catSummary = _selectedCategory?.id != null
+        ? ctx.summaries[_selectedCategory!.id!]
+        : null;
 
-        if (t.categoryId == _selectedCategory!.id && t.type == 'expense') {
-          categoryExpense += t.amount;
-        }
+    if (catSummary != null && catSummary.effectiveBudget > 0) {
+      final remaining = catSummary.remaining;
+      if (newAmount > remaining) {
+        isOverCategory = true;
+        final label = catSummary.isWeeklyActive
+            ? 'Budget Mingguan ${_selectedCategory!.name}'
+            : 'Budget ${_selectedCategory!.name}';
+        categoryWarning =
+            '$label akan jebol (Over)! Sisa: ${_formatRupiah(remaining)}';
       }
-
-      // PERBAIKAN: Menambahkan .toInt() untuk komparasi tipe data
-      if (categoryExpense + newAmount > _selectedCategory!.budget.toInt()) {
+    } else {
+      final flexRemaining = ctx.flexResult.remaining;
+      if (newAmount > flexRemaining) {
         isOverCategory = true;
         categoryWarning =
-            'Budget ${_selectedCategory!.name} akan jebol (Over)!';
+            'Flex Budget akan jebol (Over Limit)! Sisa Flex: ${_formatRupiah(flexRemaining)}';
       }
     }
 
@@ -363,25 +455,50 @@ class _AddTransactionPageState extends ConsumerState<AddTransactionPage> {
     int overflowAmount,
   ) async {
     try {
-      final t1 = entity.Transaction(
-        title: title,
-        amount: mainAmount,
-        type: 'expense',
-        categoryId: _selectedCategory!.id!,
-        date: _selectedDate,
-        fundingSourceId: _selectedFundingSource!.id!,
-      );
-      await ref.read(transactionListProvider.notifier).addTransaction(t1);
+      if (_useAutoBudgetTransfer && overflowAmount > 0) {
+        final fullTx = entity.Transaction(
+          title: title,
+          amount: mainAmount + overflowAmount,
+          type: 'expense',
+          categoryId: _selectedCategory!.id!,
+          date: _selectedDate,
+          fundingSourceId: _selectedFundingSource!.id!,
+        );
+        await ref.read(transactionListProvider.notifier).addTransaction(fullTx);
+        await ref
+            .read(categoryBudgetTransferListProvider.notifier)
+            .addTransfer(
+              fromCategoryId: _overflowCategory!.id!,
+              toCategoryId: _selectedCategory!.id!,
+              amount: overflowAmount,
+              date: _selectedDate,
+              note: 'Auto-transfer saat transaksi: $title',
+            );
+      } else {
+        if (mainAmount > 0) {
+          final t1 = entity.Transaction(
+            title: title,
+            amount: mainAmount,
+            type: 'expense',
+            categoryId: _selectedCategory!.id!,
+            date: _selectedDate,
+            fundingSourceId: _selectedFundingSource!.id!,
+          );
+          await ref.read(transactionListProvider.notifier).addTransaction(t1);
+        }
 
-      final t2 = entity.Transaction(
-        title: title,
-        amount: overflowAmount,
-        type: 'expense',
-        categoryId: _overflowCategory!.id!,
-        date: _selectedDate,
-        fundingSourceId: _selectedFundingSource!.id!,
-      );
-      await ref.read(transactionListProvider.notifier).addTransaction(t2);
+        if (overflowAmount > 0) {
+          final t2 = entity.Transaction(
+            title: title,
+            amount: overflowAmount,
+            type: 'expense',
+            categoryId: _overflowCategory!.id!,
+            date: _selectedDate,
+            fundingSourceId: _selectedFundingSource!.id!,
+          );
+          await ref.read(transactionListProvider.notifier).addTransaction(t2);
+        }
+      }
 
       if (mounted) Navigator.of(context).pop();
     } catch (e) {
@@ -393,119 +510,203 @@ class _AddTransactionPageState extends ConsumerState<AddTransactionPage> {
     }
   }
 
-  Future<Category?> _showOverflowCategoryDialog({
+  Future<({Category targetCategory, bool useAutoTransfer})?>
+      _showOverflowCategoryDialog({
     required BuildContext pageContext,
     required int overflowAmount,
     required Category mainCategory,
+    required bool isMainFlex,
     required List<Category> allExpenseCategories,
-    required Map<int, int> categorySpentMap,
+    required Map<int, CategoryBudgetSummary> summaries,
     required int flexBudgetRemaining,
   }) {
-    return showDialog<Category>(
+    final mainSummary =
+        mainCategory.id != null ? summaries[mainCategory.id!] : null;
+    final canMainAutoTransfer =
+        !isMainFlex && !(mainSummary?.isWeeklyActive ?? false);
+
+    // Jika kategori utama adalah Flex, hanya tawarkan kategori ber-budget yang masih punya sisa.
+    final candidateCategories = allExpenseCategories.where((cat) {
+      if (cat.id == mainCategory.id) return false;
+      final summary = cat.id != null ? summaries[cat.id!] : null;
+      final isCatBudgeted = (summary?.effectiveBudget ?? 0) > 0;
+      if (isMainFlex) {
+        return isCatBudgeted && (summary?.remaining ?? 0) > 0;
+      }
+      return true;
+    }).toList();
+
+    bool useAutoTransfer = false;
+
+    return showDialog<({Category targetCategory, bool useAutoTransfer})>(
       context: pageContext,
       builder: (ctx) {
-        return AlertDialog(
-          title: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const Text(
-                'Pilih Tambahan Budget',
-                style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
-              ),
-              const SizedBox(height: 6),
-              Text(
-                'Budget ${mainCategory.name} tidak cukup.\nAlokasikan ${_formatRupiah(overflowAmount)} ke kategori:',
-                style: TextStyle(
-                  fontSize: 13,
-                  color: Colors.grey[700],
-                  fontWeight: FontWeight.normal,
-                ),
-              ),
-            ],
-          ),
-          contentPadding: const EdgeInsets.symmetric(vertical: 8),
-          content: SizedBox(
-            width: double.maxFinite,
-            child: ListView.builder(
-              shrinkWrap: true,
-              itemCount: allExpenseCategories.length,
-              itemBuilder: (_, index) {
-                final cat = allExpenseCategories[index];
-                if (cat.id == mainCategory.id) return const SizedBox.shrink();
-                final spent = categorySpentMap[cat.id] ?? 0;
-                final remaining = cat.budget > 0 ? cat.budget - spent : null;
-                return ListTile(
-                  leading: Container(
-                    padding: const EdgeInsets.all(8),
-                    decoration: BoxDecoration(
-                      color: Color(cat.color).withOpacity(0.1),
-                      shape: BoxShape.circle,
-                    ),
-                    child: Icon(
-                      AppIcons.getIcon(cat.icon),
-                      color: Color(cat.color),
-                      size: 20,
+        return StatefulBuilder(
+          builder: (ctx, setDialogState) {
+            return AlertDialog(
+              title: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Text(
+                    'Pilih Tambahan Budget',
+                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    isMainFlex
+                        ? 'Flex Budget tidak cukup.\nAmbil ${_formatRupiah(overflowAmount)} dari kategori ber-budget:'
+                        : 'Budget ${mainCategory.name} tidak cukup.\nAlokasikan ${_formatRupiah(overflowAmount)} dari kategori:',
+                    style: TextStyle(
+                      fontSize: 13,
+                      color: Colors.grey[700],
+                      fontWeight: FontWeight.normal,
                     ),
                   ),
-                  title: Text(cat.name),
-                  trailing: remaining != null
-                      ? Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 3,
-                          ),
-                          decoration: BoxDecoration(
-                            color: (remaining >= 0 ? Colors.green : Colors.red)
-                                .withOpacity(0.12),
-                            borderRadius: BorderRadius.circular(6),
-                          ),
-                          child: Text(
-                            _compactNumber(remaining),
-                            style: TextStyle(
-                              fontSize: 11,
-                              fontWeight: FontWeight.bold,
-                              color: remaining >= 0
-                                  ? Colors.green[700]
-                                  : Colors.red[700],
-                            ),
-                          ),
-                        )
-                      : Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 3,
-                          ),
-                          decoration: BoxDecoration(
-                            color:
-                                (flexBudgetRemaining >= 0
-                                        ? Colors.teal
-                                        : Colors.orange)
-                                    .withOpacity(0.12),
-                            borderRadius: BorderRadius.circular(6),
-                          ),
-                          child: Text(
-                            'Flex ${_compactNumber(flexBudgetRemaining)}',
-                            style: TextStyle(
-                              fontSize: 11,
-                              fontWeight: FontWeight.bold,
-                              color: flexBudgetRemaining >= 0
-                                  ? Colors.teal
-                                  : Colors.orange[700],
-                            ),
+                  if (canMainAutoTransfer) ...[
+                    const SizedBox(height: 10),
+                    SegmentedButton<bool>(
+                      segments: const [
+                        ButtonSegment(
+                          value: false,
+                          label: Text(
+                            'Pecah Transaksi',
+                            style: TextStyle(fontSize: 11),
                           ),
                         ),
-                  onTap: () => Navigator.pop(ctx, cat),
-                );
-              },
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text('Batal'),
-            ),
-          ],
+                        ButtonSegment(
+                          value: true,
+                          label: Text(
+                            'Transfer Budget',
+                            style: TextStyle(fontSize: 11),
+                          ),
+                        ),
+                      ],
+                      selected: {useAutoTransfer},
+                      onSelectionChanged: (sel) {
+                        setDialogState(() => useAutoTransfer = sel.first);
+                      },
+                    ),
+                  ],
+                ],
+              ),
+              contentPadding: const EdgeInsets.symmetric(vertical: 8),
+              content: SizedBox(
+                width: double.maxFinite,
+                child: candidateCategories.isEmpty
+                    ? const Padding(
+                        padding: EdgeInsets.all(16),
+                        child: Text(
+                          'Tidak ada kategori ber-budget dengan sisa yang tersedia.',
+                          textAlign: TextAlign.center,
+                        ),
+                      )
+                    : ListView.builder(
+                        shrinkWrap: true,
+                        itemCount: candidateCategories.length,
+                        itemBuilder: (_, index) {
+                          final cat = candidateCategories[index];
+                          final summary =
+                              cat.id != null ? summaries[cat.id!] : null;
+                          final hasBudget =
+                              (summary?.effectiveBudget ?? 0) > 0;
+                          final remaining =
+                              hasBudget ? summary!.remaining : null;
+                          final canTransferFromCat =
+                              useAutoTransfer &&
+                              hasBudget &&
+                              !(summary?.isWeeklyActive ?? false);
+                          final disabledForMode =
+                              useAutoTransfer && !canTransferFromCat;
+
+                          return ListTile(
+                            enabled: !disabledForMode,
+                            leading: Container(
+                              padding: const EdgeInsets.all(8),
+                              decoration: BoxDecoration(
+                                color: Color(cat.color).withValues(alpha: 0.1),
+                                shape: BoxShape.circle,
+                              ),
+                              child: Icon(
+                                AppIcons.getIcon(cat.icon),
+                                color: Color(cat.color),
+                                size: 20,
+                              ),
+                            ),
+                            title: Text(cat.name),
+                            subtitle: disabledForMode
+                                ? const Text(
+                                    'Hanya untuk kategori bulanan ber-budget',
+                                    style: TextStyle(fontSize: 10),
+                                  )
+                                : null,
+                            trailing: remaining != null
+                                ? Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 8,
+                                      vertical: 3,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: (remaining >= 0
+                                              ? Colors.green
+                                              : Colors.red)
+                                          .withValues(alpha: 0.12),
+                                      borderRadius: BorderRadius.circular(6),
+                                    ),
+                                    child: Text(
+                                      summary!.isWeeklyActive
+                                          ? '${_compactNumber(remaining)}/mg'
+                                          : _compactNumber(remaining),
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.bold,
+                                        color: remaining >= 0
+                                            ? Colors.green[700]
+                                            : Colors.red[700],
+                                      ),
+                                    ),
+                                  )
+                                : Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 8,
+                                      vertical: 3,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: (flexBudgetRemaining >= 0
+                                              ? Colors.teal
+                                              : Colors.orange)
+                                          .withValues(alpha: 0.12),
+                                      borderRadius: BorderRadius.circular(6),
+                                    ),
+                                    child: Text(
+                                      'Flex ${_compactNumber(flexBudgetRemaining)}',
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.bold,
+                                        color: flexBudgetRemaining >= 0
+                                            ? Colors.teal
+                                            : Colors.orange[700],
+                                      ),
+                                    ),
+                                  ),
+                            onTap: disabledForMode
+                                ? null
+                                : () => Navigator.pop(ctx, (
+                                    targetCategory: cat,
+                                    useAutoTransfer: useAutoTransfer,
+                                  )),
+                          );
+                        },
+                      ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child: const Text('Batal'),
+                ),
+              ],
+            );
+          },
         );
       },
     );
@@ -519,25 +720,7 @@ class _AddTransactionPageState extends ConsumerState<AddTransactionPage> {
     ).format(amount);
   }
 
-  String _compactNumber(int value) {
-    final abs = value.abs();
-    final sign = value < 0 ? '-' : '';
-    if (abs >= 1000000) {
-      final double val = abs / 1000000;
-      final formatted = val.toStringAsFixed(
-        val.truncateToDouble() == val ? 0 : 1,
-      );
-      return '$sign${formatted}jt';
-    } else if (abs >= 1000) {
-      final double val = abs / 1000;
-      final formatted = val.toStringAsFixed(
-        val.truncateToDouble() == val ? 0 : 1,
-      );
-      return '$sign${formatted}k';
-    } else {
-      return '$sign$abs';
-    }
-  }
+  String _compactNumber(int value) => formatCompactNumber(value);
 
   void _showCategoryPicker() {
     setState(() => _isAmountFocused = false);
@@ -561,24 +744,48 @@ class _AddTransactionPageState extends ConsumerState<AddTransactionPage> {
               builder: (context, ref, child) {
                 final categoryListState = ref.watch(categoryListProvider);
                 final transactionsAsync = ref.watch(transactionListProvider);
-                final flexBudget = ref.watch(flexBudgetCalculationProvider);
+                final budgetTransfers =
+                    ref.watch(categoryBudgetTransferListProvider).value ?? [];
+                final walletTransfers =
+                    ref.watch(walletTransferListProvider).value ?? [];
+                final selectedIncomeIds = ref.watch(flexIncomeSettingsProvider);
+                final excludedTransferInIds =
+                    ref.watch(flexExcludedTransferInProvider);
+                final carryover = ref.watch(walletCarryoverProvider);
                 final currentWallet = ref.watch(selectedWalletProvider);
                 final isMonthly = currentWallet?.isMonthly ?? true;
                 final now = DateTime.now();
+                final excludeId = widget.transactionToEdit?.id;
 
-                // Hitung pengeluaran per kategori untuk bulan ini
-                final Map<int, int> categorySpentMap = {};
-                transactionsAsync.whenData((transactions) {
-                  for (final t in transactions) {
-                    if (t.type != 'expense') continue;
-                    final isMonthMatch = isMonthly
-                        ? (t.date.month == now.month && t.date.year == now.year)
-                        : true;
-                    if (!isMonthMatch) continue;
-                    categorySpentMap[t.categoryId] =
-                        (categorySpentMap[t.categoryId] ?? 0) + t.amount;
-                  }
-                });
+                final allCategories = (categoryListState.value ?? [])
+                    .cast<Category>()
+                    .toList();
+                final transactions = transactionsAsync.value ?? [];
+
+                final summaries =
+                    BudgetCalculator.computeEffectiveCategoryBudgets(
+                      walletId: currentWallet?.id,
+                      categories: allCategories,
+                      transactions: transactions,
+                      budgetTransfers: budgetTransfers,
+                      walletTransfers: walletTransfers,
+                      isMonthlyWallet: isMonthly,
+                      referenceDate: now,
+                      excludeTransactionId: excludeId,
+                    );
+
+                final flexBudget = BudgetCalculator.computeFlexBudget(
+                  walletId: currentWallet?.id ?? 0,
+                  categories: allCategories,
+                  budgetSummaries: summaries,
+                  transactions: transactions,
+                  walletTransfers: walletTransfers,
+                  selectedIncomeIds: selectedIncomeIds,
+                  excludedTransferInIds: excludedTransferInIds,
+                  carryover: carryover,
+                  referenceDate: now,
+                  excludeTransactionId: excludeId,
+                );
 
                 final formatter = NumberFormat.currency(
                   locale: 'id_ID',
@@ -658,55 +865,68 @@ class _AddTransactionPageState extends ConsumerState<AddTransactionPage> {
                               final isSelected =
                                   _selectedCategory?.id == cat.id;
 
-                              // Hitung sisa budget kategori ini (hanya jika ada budget)
+                              // Hitung sisa budget kategori ini (mingguan, bulanan/efektif, atau Flex)
+                              final summary =
+                                  cat.id != null ? summaries[cat.id!] : null;
+                              final hasBudget =
+                                  (summary?.effectiveBudget ?? 0) > 0;
                               String? remainingLabel;
                               Color? remainingColor;
-                              if (_type == 'expense' && cat.budget > 0) {
-                                final spent = categorySpentMap[cat.id] ?? 0;
-                                final remaining = cat.budget - spent;
+                              if (_type == 'expense' && hasBudget) {
+                                final remaining = summary!.remaining;
                                 remainingColor = remaining >= 0
                                     ? Colors.green[700]
                                     : Colors.red[700];
-                                remainingLabel = _compactNumber(remaining);
+                                remainingLabel = summary.isWeeklyActive
+                                    ? '${_compactNumber(remaining)}/mg'
+                                    : _compactNumber(remaining);
                               }
 
                               return GestureDetector(
                                 onTap: () async {
-                                  // Cek apakah perlu split overflow
                                   final amountStr = _amountController.text
                                       .replaceAll('.', '');
                                   final amount = int.tryParse(amountStr) ?? 0;
-                                  if (amount > 0 &&
-                                      cat.budget > 0 &&
-                                      _type == 'expense') {
-                                    final spent = categorySpentMap[cat.id] ?? 0;
-                                    final remaining = cat.budget - spent;
-                                    if (remaining > 0 && amount > remaining) {
-                                      final overflow = amount - remaining;
-                                      final overflowCat =
-                                          await _showOverflowCategoryDialog(
-                                            pageContext: pageContext,
-                                            overflowAmount: overflow,
-                                            mainCategory: cat,
-                                            allExpenseCategories: filtered,
-                                            categorySpentMap: categorySpentMap,
-                                            flexBudgetRemaining:
-                                                flexBudget.remaining,
-                                          );
-                                      if (overflowCat != null) {
-                                        setState(() {
-                                          _selectedCategory = cat;
-                                          _overflowCategory = overflowCat;
-                                          _splitMainAmount = remaining;
-                                          _splitOverflowAmount = overflow;
-                                          _isCategoryInitialized = true;
-                                        });
-                                        if (context.mounted) {
-                                          Navigator.pop(context);
-                                        }
+                                  final remaining = _remainingForCategory(
+                                    cat,
+                                    summaries,
+                                    flexBudget,
+                                  );
+
+                                  if (widget.transactionToEdit == null &&
+                                      amount > 0 &&
+                                      _type == 'expense' &&
+                                      amount > remaining) {
+                                    final mainAmt =
+                                        remaining > 0 ? remaining : 0;
+                                    final overflow = amount - mainAmt;
+                                    final resolution =
+                                        await _showOverflowCategoryDialog(
+                                          pageContext: pageContext,
+                                          overflowAmount: overflow,
+                                          mainCategory: cat,
+                                          isMainFlex: !hasBudget,
+                                          allExpenseCategories: filtered,
+                                          summaries: summaries,
+                                          flexBudgetRemaining:
+                                              flexBudget.remaining,
+                                        );
+                                    if (resolution != null) {
+                                      setState(() {
+                                        _selectedCategory = cat;
+                                        _overflowCategory =
+                                            resolution.targetCategory;
+                                        _splitMainAmount = mainAmt;
+                                        _splitOverflowAmount = overflow;
+                                        _useAutoBudgetTransfer =
+                                            resolution.useAutoTransfer;
+                                        _isCategoryInitialized = true;
+                                      });
+                                      if (context.mounted) {
+                                        Navigator.pop(context);
                                       }
-                                      return;
                                     }
+                                    return;
                                   }
                                   // Seleksi normal (tanpa split)
                                   setState(() {
@@ -714,6 +934,7 @@ class _AddTransactionPageState extends ConsumerState<AddTransactionPage> {
                                     _overflowCategory = null;
                                     _splitMainAmount = null;
                                     _splitOverflowAmount = null;
+                                    _useAutoBudgetTransfer = false;
                                     _isCategoryInitialized = true;
                                   });
                                   Navigator.pop(context);
@@ -921,6 +1142,7 @@ class _AddTransactionPageState extends ConsumerState<AddTransactionPage> {
                             _overflowCategory = null;
                             _splitMainAmount = null;
                             _splitOverflowAmount = null;
+                            _useAutoBudgetTransfer = false;
                             _isCategoryInitialized = false;
                           });
                         },
@@ -1022,7 +1244,9 @@ class _AddTransactionPageState extends ConsumerState<AddTransactionPage> {
                                 children: [
                                   Text(
                                     _overflowCategory != null
-                                        ? '${_selectedCategory!.name}  +  ${_overflowCategory!.name}'
+                                        ? (_useAutoBudgetTransfer
+                                            ? '${_selectedCategory!.name}  (Transfer dari ${_overflowCategory!.name})'
+                                            : '${_selectedCategory!.name}  +  ${_overflowCategory!.name}')
                                         : (_selectedCategory?.name ??
                                               'Pilih Kategori'),
                                     style: TextStyle(
@@ -1037,7 +1261,9 @@ class _AddTransactionPageState extends ConsumerState<AddTransactionPage> {
                                       _splitOverflowAmount != null) ...[
                                     const SizedBox(height: 2),
                                     Text(
-                                      '${_formatRupiah(_splitMainAmount!)}  &  ${_formatRupiah(_splitOverflowAmount!)}',
+                                      _useAutoBudgetTransfer
+                                          ? 'Utuh ${_formatRupiah(_splitMainAmount! + _splitOverflowAmount!)} (transfer budget ${_formatRupiah(_splitOverflowAmount!)})'
+                                          : '${_formatRupiah(_splitMainAmount!)}  &  ${_formatRupiah(_splitOverflowAmount!)}',
                                       style: TextStyle(
                                         fontSize: 12,
                                         color: Colors.grey[600],

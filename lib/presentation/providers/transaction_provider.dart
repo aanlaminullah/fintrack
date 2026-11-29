@@ -1,9 +1,12 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../data/datasources/local/database_helper.dart';
 import '../../domain/entities/transaction.dart';
+import '../../domain/entities/wallet_transfer.dart';
 import '../../data/models/transaction_model.dart';
 import 'wallet_provider.dart';
 import 'funding_source_provider.dart';
+import 'auto_backup_provider.dart';
+import 'wallet_transfer_provider.dart';
 
 // --- 1. PROVIDER LIST TRANSAKSI UTAMA ---
 final transactionListProvider =
@@ -68,6 +71,9 @@ class TransactionList extends AsyncNotifier<List<Transaction>> {
     // Refresh state
     state = AsyncValue.data(await _fetchTransactions(currentWallet.id!));
     ref.invalidate(fundingSourceBalancesProvider);
+
+    // Pemicu backup otomatis berbasis jumlah transaksi
+    ref.read(autoBackupProvider.notifier).recordTransactionActivity();
   }
 
   Future<void> updateTransaction(Transaction transaction) async {
@@ -99,6 +105,7 @@ class TransactionList extends AsyncNotifier<List<Transaction>> {
 
     state = AsyncValue.data(await _fetchTransactions(currentWallet.id!));
     ref.invalidate(fundingSourceBalancesProvider);
+    ref.read(autoBackupProvider.notifier).recordTransactionActivity();
   }
 
   Future<void> deleteTransaction(int id) async {
@@ -110,17 +117,21 @@ class TransactionList extends AsyncNotifier<List<Transaction>> {
 
     state = AsyncValue.data(await _fetchTransactions(currentWallet.id!));
     ref.invalidate(fundingSourceBalancesProvider);
+    ref.read(autoBackupProvider.notifier).recordTransactionActivity();
   }
 }
 
-// --- 2. PROVIDER SUMMARY (Hitung Total Saldo/Pemasukan/Pengeluaran) ---
+// --- 2. PROVIDER SUMMARY (Hitung Total Saldo/Pemasukan/Pengeluaran + Transfer Wallet) ---
 final dashboardSummaryProvider =
     Provider.autoDispose<AsyncValue<Map<String, int>>>((ref) {
       final transactionsAsync = ref.watch(transactionListProvider);
+      final transfersAsync = ref.watch(walletTransferListProvider);
       final currentWallet = ref.watch(selectedWalletProvider);
 
       return transactionsAsync.whenData((transactions) {
         final isMonthlyWallet = currentWallet?.isMonthly ?? true;
+        final walletId = currentWallet?.id;
+        final transfers = transfersAsync.value ?? [];
 
         int totalIncome = 0;
         int totalExpense = 0;
@@ -129,20 +140,22 @@ final dashboardSummaryProvider =
 
         final now = DateTime.now();
 
-        for (var t in transactions) {
+        for (final t in transactions) {
           if (t.type == 'income') totalIncome += t.amount;
           if (t.type == 'expense') totalExpense += t.amount;
 
-          DateTime tDate;
-          try {
-            tDate = t.date;
-          } catch (_) {
-            tDate = DateTime.parse(t.date.toString());
-          }
-
-          if (tDate.year == now.year && tDate.month == now.month) {
+          if (t.date.year == now.year && t.date.month == now.month) {
             if (t.type == 'income') monthlyIncome += t.amount;
             if (t.type == 'expense') monthlyExpense += t.amount;
+          }
+        }
+
+        int transferIn = 0;
+        int transferOut = 0;
+        if (walletId != null) {
+          for (final tr in transfers) {
+            if (tr.toWalletId == walletId) transferIn += tr.amount;
+            if (tr.fromWalletId == walletId) transferOut += tr.amount;
           }
         }
 
@@ -150,7 +163,69 @@ final dashboardSummaryProvider =
           // Jika bulanan, tampilkan data bulan ini. Jika akumulasi, tampilkan all-time.
           'income': isMonthlyWallet ? monthlyIncome : totalIncome,
           'expense': isMonthlyWallet ? monthlyExpense : totalExpense,
-          'total': totalIncome - totalExpense,
+          'total': (totalIncome - totalExpense) + transferIn - transferOut,
+          'transferIn': transferIn,
+          'transferOut': transferOut,
         };
+      });
+    });
+
+/// Unified activity item representing either a regular transaction or an inter-wallet transfer.
+class WalletActivityItem {
+  final DateTime date;
+  final Transaction? transaction;
+  final WalletTransfer? walletTransfer;
+  final bool isIncomingTransfer;
+
+  const WalletActivityItem({
+    required this.date,
+    this.transaction,
+    this.walletTransfer,
+    this.isIncomingTransfer = false,
+  });
+
+  bool get isTransfer => walletTransfer != null;
+}
+
+/// Combines transactions and inter-wallet transfers for the active wallet, newest first.
+final walletActivityListProvider =
+    Provider.autoDispose<AsyncValue<List<WalletActivityItem>>>((ref) {
+      final transactionsAsync = ref.watch(transactionListProvider);
+      final transfersAsync = ref.watch(walletTransferListProvider);
+      final currentWallet = ref.watch(selectedWalletProvider);
+
+      return transactionsAsync.whenData((transactions) {
+        final walletId = currentWallet?.id;
+        final transfers = transfersAsync.value ?? [];
+
+        final List<WalletActivityItem> items = [
+          for (final t in transactions)
+            WalletActivityItem(date: t.date, transaction: t),
+        ];
+
+        if (walletId != null) {
+          for (final tr in transfers) {
+            if (tr.toWalletId == walletId) {
+              items.add(
+                WalletActivityItem(
+                  date: tr.date,
+                  walletTransfer: tr,
+                  isIncomingTransfer: true,
+                ),
+              );
+            } else if (tr.fromWalletId == walletId) {
+              items.add(
+                WalletActivityItem(
+                  date: tr.date,
+                  walletTransfer: tr,
+                  isIncomingTransfer: false,
+                ),
+              );
+            }
+          }
+        }
+
+        items.sort((a, b) => b.date.compareTo(a.date));
+        return items;
       });
     });
