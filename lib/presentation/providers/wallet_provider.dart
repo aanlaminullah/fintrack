@@ -3,6 +3,7 @@ import '../../data/datasources/local/database_helper.dart';
 import '../../domain/entities/wallet.dart';
 import 'transaction_provider.dart';
 import 'category_provider.dart';
+import 'wallet_transfer_provider.dart';
 
 // 1. Provider List Semua Wallet (Sekarang menggunakan AsyncNotifier agar bisa CRUD)
 final walletListProvider =
@@ -190,3 +191,28 @@ final selectedWalletProvider =
     NotifierProvider<SelectedWalletNotifier, Wallet?>(
       SelectedWalletNotifier.new,
     );
+
+/// Computes the all-time balance of every wallet: (income - expense) + transfer_in - transfer_out.
+final walletBalancesProvider = FutureProvider<Map<int, int>>((ref) async {
+  ref.watch(walletListProvider);
+  ref.watch(transactionListProvider);
+  ref.watch(walletTransferListProvider);
+
+  final db = await DatabaseHelper.instance.database;
+  final result = await db.rawQuery('''
+    SELECT
+      w.id,
+      COALESCE((SELECT SUM(amount) FROM transactions WHERE wallet_id = w.id AND type = 'income'), 0)
+        - COALESCE((SELECT SUM(amount) FROM transactions WHERE wallet_id = w.id AND type = 'expense'), 0)
+        + COALESCE((SELECT SUM(amount) FROM wallet_transfers WHERE to_wallet_id = w.id), 0)
+        - COALESCE((SELECT SUM(amount) FROM wallet_transfers WHERE from_wallet_id = w.id), 0)
+        AS current_balance
+    FROM wallets w
+  ''');
+
+  final Map<int, int> balances = {};
+  for (final row in result) {
+    balances[row['id'] as int] = (row['current_balance'] as int?) ?? 0;
+  }
+  return balances;
+});

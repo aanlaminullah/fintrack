@@ -1,10 +1,13 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
+import '../../core/utils/budget_calculator.dart';
 import '../../domain/entities/category.dart';
 import '../../domain/entities/transaction.dart';
 import '../../core/utils/app_icons.dart';
+import '../providers/category_budget_transfer_provider.dart';
 
-class BudgetAlertCard extends StatefulWidget {
+class BudgetAlertCard extends ConsumerStatefulWidget {
   final List<Transaction> transactions;
   final List<Category> categories;
 
@@ -15,18 +18,22 @@ class BudgetAlertCard extends StatefulWidget {
   });
 
   @override
-  State<BudgetAlertCard> createState() => _BudgetAlertCardState();
+  ConsumerState<BudgetAlertCard> createState() => _BudgetAlertCardState();
 }
 
-class _BudgetAlertCardState extends State<BudgetAlertCard> {
+class _BudgetAlertCardState extends ConsumerState<BudgetAlertCard> {
   bool _isWeekly = false; // Default: Bulanan
 
   @override
   Widget build(BuildContext context) {
-    // 1. Ambil kategori yang punya budget (> 0)
-    var budgetedCategories = widget.categories
-        .where((c) => c.budget > 0)
-        .toList();
+    final effectiveSummaries = ref.watch(effectiveCategoryBudgetsProvider);
+
+    // 1. Ambil kategori yang punya effective budget (> 0)
+    var budgetedCategories = widget.categories.where((c) {
+      final effective =
+          c.id != null ? effectiveSummaries[c.id!]?.effectiveBudget : null;
+      return (effective ?? c.budget) > 0;
+    }).toList();
 
     // SORTING: Newest to Oldest (ID Besar ke Kecil)
     // Asumsi ID Auto Increment
@@ -110,7 +117,11 @@ class _BudgetAlertCardState extends State<BudgetAlertCard> {
               itemCount: budgetedCategories.length,
               itemBuilder: (context, index) {
                 final cat = budgetedCategories[index];
-                return _buildListItem(cat);
+                final effectiveBudget = cat.id != null
+                    ? (effectiveSummaries[cat.id!]?.effectiveBudget ??
+                          cat.budget)
+                    : cat.budget;
+                return _buildListItem(cat, effectiveBudget);
               },
             ),
           ),
@@ -119,7 +130,7 @@ class _BudgetAlertCardState extends State<BudgetAlertCard> {
     );
   }
 
-  Widget _buildListItem(Category category) {
+  Widget _buildListItem(Category category, int effectiveBudget) {
     // --- LOGIKA HITUNGAN ---
     final now = DateTime.now();
     int limit = 0;
@@ -127,9 +138,8 @@ class _BudgetAlertCardState extends State<BudgetAlertCard> {
 
     if (_isWeekly) {
       // MODE MINGGUAN
-      // 1. Hitung Limit Mingguan (Budget / Hari di Bulan Ini * 7)
-      final daysInMonth = DateUtils.getDaysInMonth(now.year, now.month);
-      limit = ((category.budget / daysInMonth) * 7).floor();
+      // 1. Hitung Limit Mingguan (Effective Budget / Hari di Bulan Ini * 7)
+      limit = BudgetCalculator.computeWeeklyLimit(effectiveBudget, now);
 
       // 2. Hitung Pengeluaran Minggu Ini (Senin - Minggu)
       // Cari tanggal awal minggu (Senin)
@@ -161,7 +171,7 @@ class _BudgetAlertCardState extends State<BudgetAlertCard> {
           .fold(0, (sum, t) => sum + t.amount);
     } else {
       // MODE BULANAN
-      limit = category.budget;
+      limit = effectiveBudget;
       expense = widget.transactions
           .where((t) {
             return t.categoryId == category.id &&

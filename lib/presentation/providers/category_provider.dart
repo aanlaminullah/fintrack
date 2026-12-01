@@ -107,3 +107,17 @@ class CategoryList extends AsyncNotifier<List<Category>> {
     state = AsyncValue.data(await _fetchCategories(currentWallet.id!));
   }
 }
+
+/// Fetches expense categories belonging to a specific wallet (used when transferring to another wallet).
+final expenseCategoriesByWalletProvider =
+    FutureProvider.family<List<Category>, int>((ref, walletId) async {
+      ref.watch(categoryListProvider);
+      final db = await DatabaseHelper.instance.database;
+      final result = await db.query(
+        'categories',
+        where: 'wallet_id = ? AND type = ?',
+        whereArgs: [walletId, 'expense'],
+        orderBy: 'id ASC',
+      );
+      return result.map((json) => CategoryModel.fromJson(json)).toList();
+    });

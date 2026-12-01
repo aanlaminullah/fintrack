@@ -6,9 +6,16 @@ import '../providers/transaction_provider.dart';
 import '../providers/chart_provider.dart';
 import '../providers/category_provider.dart';
 import '../providers/wallet_provider.dart'; // Import Wallet Provider
+import '../providers/wallet_transfer_provider.dart';
+import '../providers/category_budget_transfer_provider.dart';
+import '../providers/carryover_provider.dart';
+import '../providers/funding_source_provider.dart';
+import '../providers/funding_source_transfer_provider.dart';
+import '../../core/utils/currency_formatter.dart';
 
 // Import Widgets & Pages
 import '../widgets/summary_card.dart';
+import '../widgets/funding_sources_card.dart';
 import '../widgets/transaction_item.dart';
 import '../widgets/expense_pie_chart.dart';
 import '../widgets/budget_summary_widget.dart';
@@ -28,6 +35,11 @@ import '../../core/services/report_service.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'dart:typed_data';
 import 'wallet_list_page.dart'; // Tambahkan ini di deretan import
+import 'wallet_transfer_page.dart';
+import 'funding_source_list_page.dart';
+import 'funding_source_transfer_page.dart';
+import 'auto_backup_settings_page.dart';
+import '../providers/auto_backup_provider.dart';
 
 class DashboardPage extends ConsumerStatefulWidget {
   const DashboardPage({super.key});
@@ -38,16 +50,19 @@ class DashboardPage extends ConsumerStatefulWidget {
 
 class _DashboardPageState extends ConsumerState<DashboardPage> {
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
-  final PageController _pageController = PageController();
-  int _currentPage = 0;
+  final PageController _pageController = PageController(initialPage: 1);
+  int _currentPage = 1;
 
   @override
   void initState() {
     super.initState();
-    // Load wallet pertama kali saat aplikasi dibuka
-    Future.microtask(
-      () => ref.read(selectedWalletProvider.notifier).loadInitial(),
-    );
+    // Load wallet dan cek backup otomatis saat aplikasi dibuka
+    Future.microtask(() async {
+      await ref.read(selectedWalletProvider.notifier).loadInitial();
+      if (mounted) {
+        ref.read(autoBackupProvider.notifier).checkAndTriggerAutoBackup();
+      }
+    });
   }
 
   @override
@@ -60,6 +75,7 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
   Widget build(BuildContext context) {
     final summaryState = ref.watch(dashboardSummaryProvider);
     final transactionListState = ref.watch(transactionListProvider);
+    final activityListState = ref.watch(walletActivityListProvider);
     final categoryListState = ref.watch(categoryListProvider);
 
     // Data Wallet untuk Dropdown
@@ -149,9 +165,69 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
                         );
                       },
                     ),
+                    _buildModernMenuItem(
+                      context,
+                      title: 'Transfer Antar Wallet',
+                      icon: Icons.compare_arrows,
+                      color: Colors.blue,
+                      onTap: () {
+                        Navigator.pop(context);
+                        Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                            builder: (_) => const WalletTransferPage(),
+                          ),
+                        );
+                      },
+                    ),
+                    _buildModernMenuItem(
+                      context,
+                      title: 'Kelola Sumber Dana',
+                      icon: Icons.savings_outlined,
+                      color: Colors.purple,
+                      onTap: () {
+                        Navigator.pop(context);
+                        Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                            builder: (_) => const FundingSourceListPage(),
+                          ),
+                        );
+                      },
+                    ),
+                    _buildModernMenuItem(
+                      context,
+                      title: 'Transfer Sumber Dana',
+                      icon: Icons.swap_horiz,
+                      color: Colors.deepOrange,
+                      onTap: () {
+                        Navigator.pop(context);
+                        Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                            builder: (_) => const FundingSourceTransferPage(),
+                          ),
+                        );
+                      },
+                    ),
                     const SizedBox(height: 10),
                     const Divider(),
                     const SizedBox(height: 10),
+                    _buildModernMenuItem(
+                      context,
+                      title: 'Backup Otomatis',
+                      icon: Icons.cloud_sync,
+                      color: Colors.teal,
+                      onTap: () {
+                        Navigator.pop(context);
+                        Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                            builder: (_) => const AutoBackupSettingsPage(),
+                          ),
+                        );
+                      },
+                    ),
                     _buildModernMenuItem(
                       context,
                       title: 'Backup Data (Export)',
@@ -234,23 +310,24 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
                   ...wallets
                       .where((w) => w.isActive)
                       .map<DropdownMenuItem<Wallet>>((Wallet wallet) {
-                    return DropdownMenuItem<Wallet>(
-                      value: wallet,
-                      child: Row(
-                        children: [
-                          Icon(
-                            wallet.isMonthly
-                                ? Icons.account_balance_wallet
-                                : Icons.savings,
-                            color: Colors.teal,
-                            size: 18,
+                        return DropdownMenuItem<Wallet>(
+                          value: wallet,
+                          child: Row(
+                            children: [
+                              Icon(
+                                wallet.isMonthly
+                                    ? Icons.account_balance_wallet
+                                    : Icons.savings,
+                                color: Colors.teal,
+                                size: 18,
+                              ),
+                              const SizedBox(width: 8),
+                              Text(wallet.name),
+                            ],
                           ),
-                          const SizedBox(width: 8),
-                          Text(wallet.name),
-                        ],
-                      ),
-                    );
-                  }).toList(),
+                        );
+                      })
+                      .toList(),
                 ],
               ),
             );
@@ -272,6 +349,12 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
           ref.invalidate(dashboardChartProvider);
           ref.invalidate(monthlyChartProvider);
           ref.invalidate(walletListProvider); // Refresh wallet juga
+          ref.invalidate(walletTransferListProvider);
+          ref.invalidate(walletBalancesProvider);
+          ref.invalidate(categoryBudgetTransferListProvider);
+          ref.invalidate(carryoverSettlementProvider);
+          ref.invalidate(fundingSourceListProvider);
+          ref.invalidate(fundingSourceBalancesProvider);
         },
         child: SingleChildScrollView(
           physics: const AlwaysScrollableScrollPhysics(),
@@ -282,7 +365,7 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
               children: [
                 const SizedBox(height: 10),
 
-                // --- CAROUSEL (2 HALAMAN) ---
+                // --- CAROUSEL (3 HALAMAN) ---
                 SizedBox(
                   height: 220,
                   child: PageView(
@@ -293,19 +376,30 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
                       });
                     },
                     children: [
-                      // HALAMAN 1: TOTAL SALDO
+                      // HALAMAN 1: SALDO SUMBER DANA (UNGU - SWIPE KE KANAN DARI DEFAULT)
+                      const FundingSourcesCard(),
+
+                      // HALAMAN 2 (DEFAULT): TOTAL SALDO (TEAL)
                       summaryState.when(
                         data: (data) => SummaryCard(
                           totalBalance: data['total'] ?? 0,
                           income: data['income'] ?? 0,
                           expense: data['expense'] ?? 0,
+                          onTransferTap: () {
+                            Navigator.push(
+                              context,
+                              MaterialPageRoute(
+                                builder: (_) => const WalletTransferPage(),
+                              ),
+                            );
+                          },
                         ),
                         loading: () =>
                             const Center(child: CircularProgressIndicator()),
                         error: (err, _) => Center(child: Text('Error: $err')),
                       ),
 
-                      // HALAMAN 2: PIE CHART
+                      // HALAMAN 3: PIE CHART
                       Consumer(
                         builder: (context, ref, child) {
                           final chartData = ref.watch(dashboardChartProvider);
@@ -328,10 +422,10 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
 
                 const SizedBox(height: 12),
 
-                // DOTS INDICATOR (2 TITIK)
+                // DOTS INDICATOR (3 TITIK)
                 Row(
                   mainAxisAlignment: MainAxisAlignment.center,
-                  children: List.generate(2, (index) {
+                  children: List.generate(3, (index) {
                     return AnimatedContainer(
                       duration: const Duration(milliseconds: 300),
                       margin: const EdgeInsets.symmetric(horizontal: 4),
@@ -339,7 +433,7 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
                       width: _currentPage == index ? 24 : 8,
                       decoration: BoxDecoration(
                         color: _currentPage == index
-                            ? Colors.teal
+                            ? (_currentPage == 0 ? Colors.purple : Colors.teal)
                             : Colors.grey.shade300,
                         borderRadius: BorderRadius.circular(4),
                       ),
@@ -396,10 +490,10 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
 
                 const SizedBox(height: 10),
 
-                // LIST TRANSAKSI
-                transactionListState.when(
-                  data: (transactions) {
-                    if (transactions.isEmpty) {
+                // LIST TRANSAKSI & MUTASI WALLET
+                activityListState.when(
+                  data: (activities) {
+                    if (activities.isEmpty) {
                       return Center(
                         child: Column(
                           mainAxisAlignment: MainAxisAlignment.center,
@@ -420,13 +514,100 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
                         ),
                       );
                     }
-                    final recentTransactions = transactions.take(5).toList();
+                    final recentActivities = activities.take(5).toList();
                     return ListView.builder(
                       shrinkWrap: true,
                       physics: const NeverScrollableScrollPhysics(),
-                      itemCount: recentTransactions.length,
+                      itemCount: recentActivities.length,
                       itemBuilder: (context, index) {
-                        final transaction = recentTransactions[index];
+                        final item = recentActivities[index];
+                        if (item.isTransfer) {
+                          final tr = item.walletTransfer!;
+                          final isIncoming = item.isIncomingTransfer;
+                          final peerName = isIncoming
+                              ? (tr.fromWallet?.name ?? 'Wallet Lain')
+                              : (tr.toWallet?.name ?? 'Wallet Lain');
+                          return Card(
+                            elevation: 0,
+                            color: Colors.white,
+                            margin: const EdgeInsets.symmetric(vertical: 6),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(16),
+                              side: BorderSide(color: Colors.grey.shade100),
+                            ),
+                            child: ListTile(
+                              onTap: () {
+                                Navigator.push(
+                                  context,
+                                  MaterialPageRoute(
+                                    builder: (_) => WalletTransferPage(
+                                      transferToEdit: tr,
+                                    ),
+                                  ),
+                                );
+                              },
+                              contentPadding: const EdgeInsets.symmetric(
+                                horizontal: 16,
+                                vertical: 8,
+                              ),
+                              leading: Container(
+                                padding: const EdgeInsets.all(10),
+                                decoration: BoxDecoration(
+                                  color: Colors.indigo.withValues(alpha: 0.1),
+                                  shape: BoxShape.circle,
+                                ),
+                                child: const Icon(
+                                  Icons.swap_horiz,
+                                  color: Colors.indigo,
+                                ),
+                              ),
+                              title: Text(
+                                isIncoming
+                                    ? 'Transfer dari $peerName'
+                                    : 'Transfer ke $peerName',
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.bold,
+                                  fontSize: 15,
+                                ),
+                              ),
+                              subtitle: Text(
+                                tr.note?.isNotEmpty == true
+                                    ? tr.note!
+                                    : 'Transfer Antar Wallet',
+                                style: TextStyle(
+                                  color: Colors.grey[600],
+                                  fontSize: 12,
+                                ),
+                              ),
+                              trailing: Column(
+                                crossAxisAlignment: CrossAxisAlignment.end,
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  Text(
+                                    '${isIncoming ? '+' : '-'} ${formatRupiah(tr.amount)}',
+                                    style: TextStyle(
+                                      color: isIncoming
+                                          ? Colors.green[700]
+                                          : Colors.indigo[700],
+                                      fontWeight: FontWeight.bold,
+                                      fontSize: 14,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 4),
+                                  Text(
+                                    formatDate(tr.date),
+                                    style: TextStyle(
+                                      color: Colors.grey[400],
+                                      fontSize: 10,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          );
+                        }
+
+                        final transaction = item.transaction!;
                         return InkWell(
                           onTap: () {
                             Navigator.push(
@@ -989,14 +1170,22 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
         );
 
         if (confirm == true) {
-          await DatabaseHelper.instance.closeForRestore();
+          // 1. Jalankan proses restore database secara aman
+          await DatabaseHelper.instance.restoreDatabase(backupFile);
 
-          final dbPath = await DatabaseHelper.instance.getDbPath();
-          await backupFile.copy(dbPath);
-
+          // 2. Muat ulang wallet awal dan refresh seluruh provider
+          await ref.read(selectedWalletProvider.notifier).loadInitial();
+          ref.invalidate(walletListProvider);
+          ref.invalidate(walletTransferListProvider);
+          ref.invalidate(walletBalancesProvider);
+          ref.invalidate(categoryListProvider);
+          ref.invalidate(categoryBudgetTransferListProvider);
+          ref.invalidate(carryoverSettlementProvider);
           ref.invalidate(transactionListProvider);
           ref.invalidate(dashboardSummaryProvider);
-          ref.invalidate(categoryListProvider);
+          ref.invalidate(fundingSourceListProvider);
+          ref.invalidate(fundingSourceBalancesProvider);
+          ref.invalidate(fundingSourceTransferListProvider);
 
           if (mounted) {
             Navigator.pop(context);

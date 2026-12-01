@@ -1,8 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import '../../domain/entities/wallet.dart';
+import '../../core/utils/currency_formatter.dart';
 import '../providers/wallet_provider.dart';
 import 'wallet_form_page.dart';
+import 'wallet_transfer_page.dart';
 
 class WalletListPage extends ConsumerWidget {
   const WalletListPage({super.key});
@@ -10,9 +11,24 @@ class WalletListPage extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final walletListAsync = ref.watch(walletListProvider);
+    final walletBalances = ref.watch(walletBalancesProvider).value ?? {};
 
     return Scaffold(
-      appBar: AppBar(title: const Text('Kelola Akun (Wallet)')),
+      appBar: AppBar(
+        title: const Text('Kelola Akun (Wallet)'),
+        actions: [
+          IconButton(
+            tooltip: 'Transfer Antar Wallet',
+            icon: const Icon(Icons.swap_horiz),
+            onPressed: () {
+              Navigator.push(
+                context,
+                MaterialPageRoute(builder: (_) => const WalletTransferPage()),
+              );
+            },
+          ),
+        ],
+      ),
       body: walletListAsync.when(
         data: (wallets) {
           if (wallets.isEmpty) {
@@ -100,6 +116,14 @@ class WalletListPage extends ConsumerWidget {
                           wallet.isMonthly
                               ? 'Mode Bulanan (Reset)'
                               : 'Mode Tabungan (Akumulasi)',
+                        ),
+                        Text(
+                          'Saldo: ${formatRupiah(walletBalances[wallet.id] ?? 0)}',
+                          style: const TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: Colors.teal,
+                          ),
                         ),
                         if (!wallet.isActive)
                           const Text(

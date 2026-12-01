@@ -6,11 +6,18 @@ import 'package:intl/intl.dart';
 
 import '../../domain/entities/category.dart';
 import '../../domain/entities/transaction.dart' as entity;
+import '../../domain/entities/funding_source.dart';
 import '../providers/category_provider.dart';
+import '../providers/category_budget_transfer_provider.dart';
+import '../providers/carryover_provider.dart';
 import '../providers/transaction_provider.dart';
 import '../providers/wallet_provider.dart'; // PERBAIKAN: Import ditambahkan
+import '../providers/wallet_transfer_provider.dart';
+import '../providers/funding_source_provider.dart';
 import '../providers/flex_budget_provider.dart';
 import '../../core/utils/app_icons.dart';
+import '../../core/utils/budget_calculator.dart';
+import '../../core/utils/currency_formatter.dart';
 
 class AddTransactionPage extends ConsumerStatefulWidget {
   final entity.Transaction? transactionToEdit;
@@ -32,8 +39,14 @@ class _AddTransactionPageState extends ConsumerState<AddTransactionPage> {
   String _type = 'expense';
   DateTime _selectedDate = DateTime.now();
   Category? _selectedCategory;
+  Category? _overflowCategory;
+  int? _splitMainAmount;
+  int? _splitOverflowAmount;
+  bool _useAutoBudgetTransfer = false;
   bool _isCategoryInitialized = false;
   bool _isAmountFocused = false;
+  FundingSource? _selectedFundingSource;
+  bool _isFundingSourceInitialized = false;
 
   @override
   void initState() {
@@ -119,6 +132,13 @@ class _AddTransactionPageState extends ConsumerState<AddTransactionPage> {
         return;
       }
 
+      if (_selectedFundingSource == null) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Pilih sumber dana terlebih dahulu!')),
+        );
+        return;
+      }
+
       final title = _titleController.text;
       final amountStr = _amountController.text.replaceAll('.', '');
       final amount = int.tryParse(amountStr) ?? 0;
@@ -130,6 +150,57 @@ class _AddTransactionPageState extends ConsumerState<AddTransactionPage> {
         return;
       }
 
+      // Jika ada split overflow aktif, simpan transaksi sesuai metode yang dipilih
+      if (_overflowCategory != null &&
+          _splitMainAmount != null &&
+          _splitOverflowAmount != null) {
+        await _saveSplitTransactions(
+          title,
+          _splitMainAmount!,
+          _splitOverflowAmount!,
+        );
+        return;
+      }
+
+      // Cek ulang overflow jika user mengubah nominal setelah memilih kategori
+      if (widget.transactionToEdit == null && _type == 'expense') {
+        final ctx = _computeCurrentBudgetContext();
+        final remaining = _remainingForCategory(
+          _selectedCategory!,
+          ctx.summaries,
+          ctx.flexResult,
+        );
+        if (amount > remaining) {
+          final isMainFlex =
+              (ctx.summaries[_selectedCategory!.id]?.effectiveBudget ?? 0) <= 0;
+          final expenseCats = (ref.read(categoryListProvider).value ?? [])
+              .cast<Category>()
+              .where((c) => c.type == 'expense' && c.id != null)
+              .toList();
+          final resolution = await _showOverflowCategoryDialog(
+            pageContext: context,
+            overflowAmount: amount - (remaining > 0 ? remaining : 0),
+            mainCategory: _selectedCategory!,
+            isMainFlex: isMainFlex,
+            allExpenseCategories: expenseCats,
+            summaries: ctx.summaries,
+            flexBudgetRemaining: ctx.flexResult.remaining,
+          );
+          if (resolution != null) {
+            final mainAmt = remaining > 0 ? remaining : 0;
+            final overflowAmt = amount - mainAmt;
+            setState(() {
+              _overflowCategory = resolution.targetCategory;
+              _splitMainAmount = mainAmt;
+              _splitOverflowAmount = overflowAmt;
+              _useAutoBudgetTransfer = resolution.useAutoTransfer;
+            });
+            await _saveSplitTransactions(title, mainAmt, overflowAmt);
+            return;
+          }
+        }
+      }
+
       if (_type == 'expense') {
         final shouldProceed = await _checkSafetyNet(amount);
         if (!shouldProceed) return;
@@ -139,68 +210,128 @@ class _AddTransactionPageState extends ConsumerState<AddTransactionPage> {
     }
   }
 
+  ({
+    Map<int, CategoryBudgetSummary> summaries,
+    FlexBudgetResult flexResult,
+  }) _computeCurrentBudgetContext() {
+    final currentWallet = ref.read(selectedWalletProvider);
+    final categories = (ref.read(categoryListProvider).value ?? [])
+        .cast<Category>()
+        .toList();
+    final transactions = ref.read(transactionListProvider).value ?? [];
+    final budgetTransfers =
+        ref.read(categoryBudgetTransferListProvider).value ?? [];
+    final walletTransfers = ref.read(walletTransferListProvider).value ?? [];
+    final selectedIncomeIds = ref.read(flexIncomeSettingsProvider);
+    final excludedTransferInIds = ref.read(flexExcludedTransferInProvider);
+    final carryover = ref.read(walletCarryoverProvider);
+    final now = DateTime.now();
+    final excludeId = widget.transactionToEdit?.id;
+
+    final summaries = BudgetCalculator.computeEffectiveCategoryBudgets(
+      walletId: currentWallet?.id,
+      categories: categories,
+      transactions: transactions,
+      budgetTransfers: budgetTransfers,
+      walletTransfers: walletTransfers,
+      isMonthlyWallet: currentWallet?.isMonthly ?? true,
+      referenceDate: now,
+      excludeTransactionId: excludeId,
+    );
+
+    final flexResult = BudgetCalculator.computeFlexBudget(
+      walletId: currentWallet?.id ?? 0,
+      categories: categories,
+      budgetSummaries: summaries,
+      transactions: transactions,
+      walletTransfers: walletTransfers,
+      selectedIncomeIds: selectedIncomeIds,
+      excludedTransferInIds: excludedTransferInIds,
+      carryover: carryover,
+      referenceDate: now,
+      excludeTransactionId: excludeId,
+    );
+
+    return (summaries: summaries, flexResult: flexResult);
+  }
+
+  int _remainingForCategory(
+    Category category,
+    Map<int, CategoryBudgetSummary> summaries,
+    FlexBudgetResult flexResult,
+  ) {
+    final summary = category.id != null ? summaries[category.id!] : null;
+    if (summary != null && summary.effectiveBudget > 0) {
+      return summary.remaining;
+    }
+    return flexResult.remaining;
+  }
+
   Future<bool> _checkSafetyNet(int newAmount) async {
     final transactionState = ref.read(transactionListProvider);
-    final currentWallet = ref.read(
-      selectedWalletProvider,
-    ); // Sekarang Terdefinisi
-    final isMonthlyWallet = currentWallet?.isMonthly ?? true;
+    final currentWallet = ref.read(selectedWalletProvider);
 
     if (!transactionState.hasValue) return true;
 
     final allTransactions = transactionState.value!;
-    final now = DateTime.now();
+    final walletTransfers = ref.read(walletTransferListProvider).value ?? [];
+    final excludeId = widget.transactionToEdit?.id;
 
-    final activeTransactions = isMonthlyWallet
-        ? allTransactions.where((t) {
-            return t.date.month == now.month && t.date.year == now.year;
-          }).toList()
-        : allTransactions;
-
-    // 1. CEK GLOBAL
-    int totalIncome = 0;
-    int totalExpense = 0;
-
-    for (var t in activeTransactions) {
-      if (widget.transactionToEdit != null &&
-          t.id == widget.transactionToEdit!.id)
-        continue;
-
-      if (t.type == 'income')
-        totalIncome += t.amount;
-      else
-        totalExpense += t.amount;
-    }
-
-    final currentBalance = totalIncome - totalExpense;
+    // 1. CEK SALDO WALLET GLOBAL (termasuk transfer antar wallet)
+    final filteredTx = excludeId == null
+        ? allTransactions
+        : allTransactions.where((t) => t.id != excludeId).toList();
+    final currentBalance = currentWallet?.id != null
+        ? BudgetCalculator.computeSingleWalletBalance(
+            walletId: currentWallet!.id!,
+            transactions: filteredTx,
+            transfers: walletTransfers,
+          )
+        : 0;
     final balanceAfterTransaction = currentBalance - newAmount;
 
-    // 2. CEK KATEGORI
+    // 2. CEK KATEGORI (Mingguan, Bulanan/Efektif, atau Flex Budget)
     bool isOverCategory = false;
     String categoryWarning = '';
 
-    if (_selectedCategory!.budget > 0) {
-      int categoryExpense = 0;
-      // PERBAIKAN: Menggunakan activeTransactions, bukan thisMonthTransactions
-      for (var t in activeTransactions) {
-        if (widget.transactionToEdit != null &&
-            t.id == widget.transactionToEdit!.id)
-          continue;
+    final ctx = _computeCurrentBudgetContext();
+    final catSummary = _selectedCategory?.id != null
+        ? ctx.summaries[_selectedCategory!.id!]
+        : null;
 
-        if (t.categoryId == _selectedCategory!.id && t.type == 'expense') {
-          categoryExpense += t.amount;
-        }
+    if (catSummary != null && catSummary.effectiveBudget > 0) {
+      final remaining = catSummary.remaining;
+      if (newAmount > remaining) {
+        isOverCategory = true;
+        final label = catSummary.isWeeklyActive
+            ? 'Budget Mingguan ${_selectedCategory!.name}'
+            : 'Budget ${_selectedCategory!.name}';
+        categoryWarning =
+            '$label akan jebol (Over)! Sisa: ${_formatRupiah(remaining)}';
       }
-
-      // PERBAIKAN: Menambahkan .toInt() untuk komparasi tipe data
-      if (categoryExpense + newAmount > _selectedCategory!.budget.toInt()) {
+    } else {
+      final flexRemaining = ctx.flexResult.remaining;
+      if (newAmount > flexRemaining) {
         isOverCategory = true;
         categoryWarning =
-            'Budget ${_selectedCategory!.name} akan jebol (Over)!';
+            'Flex Budget akan jebol (Over Limit)! Sisa Flex: ${_formatRupiah(flexRemaining)}';
       }
     }
 
-    if (balanceAfterTransaction < 0 || isOverCategory) {
+    // 3. CEK SALDO SUMBER DANA (Tunai/Rekening)
+    bool isFundingSourceInsufficient = false;
+    int fundingSourceBalance = 0;
+    if (_type == 'expense' && _selectedFundingSource != null) {
+      final balances = await ref.read(fundingSourceBalancesProvider.future);
+      fundingSourceBalance = balances[_selectedFundingSource!.id] ?? 0;
+      if (newAmount > fundingSourceBalance) {
+        isFundingSourceInsufficient = true;
+      }
+    }
+
+    if (balanceAfterTransaction < 0 ||
+        isOverCategory ||
+        isFundingSourceInsufficient) {
       return await showDialog<bool>(
             context: context,
             builder: (ctx) => AlertDialog(
@@ -217,7 +348,7 @@ class _AddTransactionPageState extends ConsumerState<AddTransactionPage> {
                 children: [
                   if (balanceAfterTransaction < 0) ...[
                     const Text(
-                      '⚠️ SISA SALDO TIDAK CUKUP!',
+                      'âš ï¸ SISA SALDO TIDAK CUKUP!',
                       style: TextStyle(
                         color: Colors.red,
                         fontWeight: FontWeight.bold,
@@ -232,11 +363,25 @@ class _AddTransactionPageState extends ConsumerState<AddTransactionPage> {
                   ],
                   if (isOverCategory) ...[
                     Text(
-                      '⚠️ $categoryWarning',
+                      'âš ï¸ $categoryWarning',
                       style: TextStyle(
                         color: Colors.orange[800],
                         fontWeight: FontWeight.bold,
                       ),
+                    ),
+                    const SizedBox(height: 8),
+                  ],
+                  if (isFundingSourceInsufficient) ...[
+                    Text(
+                      'âš ï¸ Saldo ${_selectedFundingSource!.name} tidak cukup!',
+                      style: TextStyle(
+                        color: Colors.orange[800],
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      'Saldo ${_selectedFundingSource!.name}: ${_formatRupiah(fundingSourceBalance)}',
                     ),
                     const SizedBox(height: 8),
                   ],
@@ -275,6 +420,7 @@ class _AddTransactionPageState extends ConsumerState<AddTransactionPage> {
           type: _type,
           categoryId: _selectedCategory!.id!,
           date: _selectedDate,
+          fundingSourceId: _selectedFundingSource!.id!,
         );
         await ref
             .read(transactionListProvider.notifier)
@@ -287,6 +433,7 @@ class _AddTransactionPageState extends ConsumerState<AddTransactionPage> {
           type: _type,
           categoryId: _selectedCategory!.id!,
           date: _selectedDate,
+          fundingSourceId: _selectedFundingSource!.id!,
         );
         await ref
             .read(transactionListProvider.notifier)
@@ -302,6 +449,269 @@ class _AddTransactionPageState extends ConsumerState<AddTransactionPage> {
     }
   }
 
+  Future<void> _saveSplitTransactions(
+    String title,
+    int mainAmount,
+    int overflowAmount,
+  ) async {
+    try {
+      if (_useAutoBudgetTransfer && overflowAmount > 0) {
+        final fullTx = entity.Transaction(
+          title: title,
+          amount: mainAmount + overflowAmount,
+          type: 'expense',
+          categoryId: _selectedCategory!.id!,
+          date: _selectedDate,
+          fundingSourceId: _selectedFundingSource!.id!,
+        );
+        await ref.read(transactionListProvider.notifier).addTransaction(fullTx);
+        await ref
+            .read(categoryBudgetTransferListProvider.notifier)
+            .addTransfer(
+              fromCategoryId: _overflowCategory!.id!,
+              toCategoryId: _selectedCategory!.id!,
+              amount: overflowAmount,
+              date: _selectedDate,
+              note: 'Auto-transfer saat transaksi: $title',
+            );
+      } else {
+        if (mainAmount > 0) {
+          final t1 = entity.Transaction(
+            title: title,
+            amount: mainAmount,
+            type: 'expense',
+            categoryId: _selectedCategory!.id!,
+            date: _selectedDate,
+            fundingSourceId: _selectedFundingSource!.id!,
+          );
+          await ref.read(transactionListProvider.notifier).addTransaction(t1);
+        }
+
+        if (overflowAmount > 0) {
+          final t2 = entity.Transaction(
+            title: title,
+            amount: overflowAmount,
+            type: 'expense',
+            categoryId: _overflowCategory!.id!,
+            date: _selectedDate,
+            fundingSourceId: _selectedFundingSource!.id!,
+          );
+          await ref.read(transactionListProvider.notifier).addTransaction(t2);
+        }
+      }
+
+      if (mounted) Navigator.of(context).pop();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Error: $e'), backgroundColor: Colors.red),
+        );
+      }
+    }
+  }
+
+  Future<({Category targetCategory, bool useAutoTransfer})?>
+      _showOverflowCategoryDialog({
+    required BuildContext pageContext,
+    required int overflowAmount,
+    required Category mainCategory,
+    required bool isMainFlex,
+    required List<Category> allExpenseCategories,
+    required Map<int, CategoryBudgetSummary> summaries,
+    required int flexBudgetRemaining,
+  }) {
+    final mainSummary =
+        mainCategory.id != null ? summaries[mainCategory.id!] : null;
+    final canMainAutoTransfer =
+        !isMainFlex && !(mainSummary?.isWeeklyActive ?? false);
+
+    // Jika kategori utama adalah Flex, hanya tawarkan kategori ber-budget yang masih punya sisa.
+    final candidateCategories = allExpenseCategories.where((cat) {
+      if (cat.id == mainCategory.id) return false;
+      final summary = cat.id != null ? summaries[cat.id!] : null;
+      final isCatBudgeted = (summary?.effectiveBudget ?? 0) > 0;
+      if (isMainFlex) {
+        return isCatBudgeted && (summary?.remaining ?? 0) > 0;
+      }
+      return true;
+    }).toList();
+
+    bool useAutoTransfer = false;
+
+    return showDialog<({Category targetCategory, bool useAutoTransfer})>(
+      context: pageContext,
+      builder: (ctx) {
+        return StatefulBuilder(
+          builder: (ctx, setDialogState) {
+            return AlertDialog(
+              title: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Text(
+                    'Pilih Tambahan Budget',
+                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    isMainFlex
+                        ? 'Flex Budget tidak cukup.\nAmbil ${_formatRupiah(overflowAmount)} dari kategori ber-budget:'
+                        : 'Budget ${mainCategory.name} tidak cukup.\nAlokasikan ${_formatRupiah(overflowAmount)} dari kategori:',
+                    style: TextStyle(
+                      fontSize: 13,
+                      color: Colors.grey[700],
+                      fontWeight: FontWeight.normal,
+                    ),
+                  ),
+                  if (canMainAutoTransfer) ...[
+                    const SizedBox(height: 10),
+                    SegmentedButton<bool>(
+                      segments: const [
+                        ButtonSegment(
+                          value: false,
+                          label: Text(
+                            'Pecah Transaksi',
+                            style: TextStyle(fontSize: 11),
+                          ),
+                        ),
+                        ButtonSegment(
+                          value: true,
+                          label: Text(
+                            'Transfer Budget',
+                            style: TextStyle(fontSize: 11),
+                          ),
+                        ),
+                      ],
+                      selected: {useAutoTransfer},
+                      onSelectionChanged: (sel) {
+                        setDialogState(() => useAutoTransfer = sel.first);
+                      },
+                    ),
+                  ],
+                ],
+              ),
+              contentPadding: const EdgeInsets.symmetric(vertical: 8),
+              content: SizedBox(
+                width: double.maxFinite,
+                child: candidateCategories.isEmpty
+                    ? const Padding(
+                        padding: EdgeInsets.all(16),
+                        child: Text(
+                          'Tidak ada kategori ber-budget dengan sisa yang tersedia.',
+                          textAlign: TextAlign.center,
+                        ),
+                      )
+                    : ListView.builder(
+                        shrinkWrap: true,
+                        itemCount: candidateCategories.length,
+                        itemBuilder: (_, index) {
+                          final cat = candidateCategories[index];
+                          final summary =
+                              cat.id != null ? summaries[cat.id!] : null;
+                          final hasBudget =
+                              (summary?.effectiveBudget ?? 0) > 0;
+                          final remaining =
+                              hasBudget ? summary!.remaining : null;
+                          final canTransferFromCat =
+                              useAutoTransfer &&
+                              hasBudget &&
+                              !(summary?.isWeeklyActive ?? false);
+                          final disabledForMode =
+                              useAutoTransfer && !canTransferFromCat;
+
+                          return ListTile(
+                            enabled: !disabledForMode,
+                            leading: Container(
+                              padding: const EdgeInsets.all(8),
+                              decoration: BoxDecoration(
+                                color: Color(cat.color).withValues(alpha: 0.1),
+                                shape: BoxShape.circle,
+                              ),
+                              child: Icon(
+                                AppIcons.getIcon(cat.icon),
+                                color: Color(cat.color),
+                                size: 20,
+                              ),
+                            ),
+                            title: Text(cat.name),
+                            subtitle: disabledForMode
+                                ? const Text(
+                                    'Hanya untuk kategori bulanan ber-budget',
+                                    style: TextStyle(fontSize: 10),
+                                  )
+                                : null,
+                            trailing: remaining != null
+                                ? Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 8,
+                                      vertical: 3,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: (remaining >= 0
+                                              ? Colors.green
+                                              : Colors.red)
+                                          .withValues(alpha: 0.12),
+                                      borderRadius: BorderRadius.circular(6),
+                                    ),
+                                    child: Text(
+                                      summary!.isWeeklyActive
+                                          ? '${_compactNumber(remaining)}/mg'
+                                          : _compactNumber(remaining),
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.bold,
+                                        color: remaining >= 0
+                                            ? Colors.green[700]
+                                            : Colors.red[700],
+                                      ),
+                                    ),
+                                  )
+                                : Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 8,
+                                      vertical: 3,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: (flexBudgetRemaining >= 0
+                                              ? Colors.teal
+                                              : Colors.orange)
+                                          .withValues(alpha: 0.12),
+                                      borderRadius: BorderRadius.circular(6),
+                                    ),
+                                    child: Text(
+                                      'Flex ${_compactNumber(flexBudgetRemaining)}',
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.bold,
+                                        color: flexBudgetRemaining >= 0
+                                            ? Colors.teal
+                                            : Colors.orange[700],
+                                      ),
+                                    ),
+                                  ),
+                            onTap: disabledForMode
+                                ? null
+                                : () => Navigator.pop(ctx, (
+                                    targetCategory: cat,
+                                    useAutoTransfer: useAutoTransfer,
+                                  )),
+                          );
+                        },
+                      ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child: const Text('Batal'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+
   String _formatRupiah(int amount) {
     return NumberFormat.currency(
       locale: 'id_ID',
@@ -310,28 +720,15 @@ class _AddTransactionPageState extends ConsumerState<AddTransactionPage> {
     ).format(amount);
   }
 
-  String _compactNumber(int value) {
-    final abs = value.abs();
-    final sign = value < 0 ? '-' : '';
-    if (abs >= 1000000) {
-      final double val = abs / 1000000;
-      final formatted = val.toStringAsFixed(val.truncateToDouble() == val ? 0 : 1);
-      return '$sign${formatted}jt';
-    } else if (abs >= 1000) {
-      final double val = abs / 1000;
-      final formatted = val.toStringAsFixed(val.truncateToDouble() == val ? 0 : 1);
-      return '$sign${formatted}k';
-    } else {
-      return '$sign$abs';
-    }
-  }
+  String _compactNumber(int value) => formatCompactNumber(value);
 
   void _showCategoryPicker() {
     setState(() => _isAmountFocused = false);
     FocusManager.instance.primaryFocus?.unfocus();
+    final pageContext = context;
 
     showModalBottomSheet(
-      context: context,
+      context: pageContext,
       isScrollControlled: true,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
@@ -347,24 +744,48 @@ class _AddTransactionPageState extends ConsumerState<AddTransactionPage> {
               builder: (context, ref, child) {
                 final categoryListState = ref.watch(categoryListProvider);
                 final transactionsAsync = ref.watch(transactionListProvider);
-                final flexBudget = ref.watch(flexBudgetCalculationProvider);
+                final budgetTransfers =
+                    ref.watch(categoryBudgetTransferListProvider).value ?? [];
+                final walletTransfers =
+                    ref.watch(walletTransferListProvider).value ?? [];
+                final selectedIncomeIds = ref.watch(flexIncomeSettingsProvider);
+                final excludedTransferInIds =
+                    ref.watch(flexExcludedTransferInProvider);
+                final carryover = ref.watch(walletCarryoverProvider);
                 final currentWallet = ref.watch(selectedWalletProvider);
                 final isMonthly = currentWallet?.isMonthly ?? true;
                 final now = DateTime.now();
+                final excludeId = widget.transactionToEdit?.id;
 
-                // Hitung pengeluaran per kategori untuk bulan ini
-                final Map<int, int> categorySpentMap = {};
-                transactionsAsync.whenData((transactions) {
-                  for (final t in transactions) {
-                    if (t.type != 'expense') continue;
-                    final isMonthMatch = isMonthly
-                        ? (t.date.month == now.month && t.date.year == now.year)
-                        : true;
-                    if (!isMonthMatch) continue;
-                    categorySpentMap[t.categoryId] =
-                        (categorySpentMap[t.categoryId] ?? 0) + t.amount;
-                  }
-                });
+                final allCategories = (categoryListState.value ?? [])
+                    .cast<Category>()
+                    .toList();
+                final transactions = transactionsAsync.value ?? [];
+
+                final summaries =
+                    BudgetCalculator.computeEffectiveCategoryBudgets(
+                      walletId: currentWallet?.id,
+                      categories: allCategories,
+                      transactions: transactions,
+                      budgetTransfers: budgetTransfers,
+                      walletTransfers: walletTransfers,
+                      isMonthlyWallet: isMonthly,
+                      referenceDate: now,
+                      excludeTransactionId: excludeId,
+                    );
+
+                final flexBudget = BudgetCalculator.computeFlexBudget(
+                  walletId: currentWallet?.id ?? 0,
+                  categories: allCategories,
+                  budgetSummaries: summaries,
+                  transactions: transactions,
+                  walletTransfers: walletTransfers,
+                  selectedIncomeIds: selectedIncomeIds,
+                  excludedTransferInIds: excludedTransferInIds,
+                  carryover: carryover,
+                  referenceDate: now,
+                  excludeTransactionId: excludeId,
+                );
 
                 final formatter = NumberFormat.currency(
                   locale: 'id_ID',
@@ -444,23 +865,76 @@ class _AddTransactionPageState extends ConsumerState<AddTransactionPage> {
                               final isSelected =
                                   _selectedCategory?.id == cat.id;
 
-                              // Hitung sisa budget kategori ini (hanya jika ada budget)
+                              // Hitung sisa budget kategori ini (mingguan, bulanan/efektif, atau Flex)
+                              final summary =
+                                  cat.id != null ? summaries[cat.id!] : null;
+                              final hasBudget =
+                                  (summary?.effectiveBudget ?? 0) > 0;
                               String? remainingLabel;
                               Color? remainingColor;
-                              if (_type == 'expense' && cat.budget > 0) {
-                                final spent =
-                                    categorySpentMap[cat.id] ?? 0;
-                                final remaining = cat.budget - spent;
+                              if (_type == 'expense' && hasBudget) {
+                                final remaining = summary!.remaining;
                                 remainingColor = remaining >= 0
                                     ? Colors.green[700]
                                     : Colors.red[700];
-                                remainingLabel = _compactNumber(remaining);
+                                remainingLabel = summary.isWeeklyActive
+                                    ? '${_compactNumber(remaining)}/mg'
+                                    : _compactNumber(remaining);
                               }
 
                               return GestureDetector(
-                                onTap: () {
+                                onTap: () async {
+                                  final amountStr = _amountController.text
+                                      .replaceAll('.', '');
+                                  final amount = int.tryParse(amountStr) ?? 0;
+                                  final remaining = _remainingForCategory(
+                                    cat,
+                                    summaries,
+                                    flexBudget,
+                                  );
+
+                                  if (widget.transactionToEdit == null &&
+                                      amount > 0 &&
+                                      _type == 'expense' &&
+                                      amount > remaining) {
+                                    final mainAmt =
+                                        remaining > 0 ? remaining : 0;
+                                    final overflow = amount - mainAmt;
+                                    final resolution =
+                                        await _showOverflowCategoryDialog(
+                                          pageContext: pageContext,
+                                          overflowAmount: overflow,
+                                          mainCategory: cat,
+                                          isMainFlex: !hasBudget,
+                                          allExpenseCategories: filtered,
+                                          summaries: summaries,
+                                          flexBudgetRemaining:
+                                              flexBudget.remaining,
+                                        );
+                                    if (resolution != null) {
+                                      setState(() {
+                                        _selectedCategory = cat;
+                                        _overflowCategory =
+                                            resolution.targetCategory;
+                                        _splitMainAmount = mainAmt;
+                                        _splitOverflowAmount = overflow;
+                                        _useAutoBudgetTransfer =
+                                            resolution.useAutoTransfer;
+                                        _isCategoryInitialized = true;
+                                      });
+                                      if (context.mounted) {
+                                        Navigator.pop(context);
+                                      }
+                                    }
+                                    return;
+                                  }
+                                  // Seleksi normal (tanpa split)
                                   setState(() {
                                     _selectedCategory = cat;
+                                    _overflowCategory = null;
+                                    _splitMainAmount = null;
+                                    _splitOverflowAmount = null;
+                                    _useAutoBudgetTransfer = false;
                                     _isCategoryInitialized = true;
                                   });
                                   Navigator.pop(context);
@@ -499,31 +973,34 @@ class _AddTransactionPageState extends ConsumerState<AddTransactionPage> {
                                       maxLines: 2,
                                       overflow: TextOverflow.ellipsis,
                                     ),
-                                    if (remainingLabel != null) ...
-                                      [
-                                        const SizedBox(height: 4),
-                                        Container(
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 6,
-                                            vertical: 2,
+                                    if (remainingLabel != null) ...[
+                                      const SizedBox(height: 4),
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 6,
+                                          vertical: 2,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: remainingColor?.withOpacity(
+                                            0.12,
                                           ),
-                                          decoration: BoxDecoration(
-                                            color: remainingColor?.withOpacity(0.12),
-                                            borderRadius: BorderRadius.circular(6),
-                                          ),
-                                          child: Text(
-                                            remainingLabel,
-                                            textAlign: TextAlign.center,
-                                            style: TextStyle(
-                                              fontSize: 9,
-                                              fontWeight: FontWeight.bold,
-                                              color: remainingColor,
-                                            ),
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
+                                          borderRadius: BorderRadius.circular(
+                                            6,
                                           ),
                                         ),
-                                      ],
+                                        child: Text(
+                                          remainingLabel,
+                                          textAlign: TextAlign.center,
+                                          style: TextStyle(
+                                            fontSize: 9,
+                                            fontWeight: FontWeight.bold,
+                                            color: remainingColor,
+                                          ),
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                        ),
+                                      ),
+                                    ],
                                   ],
                                 ),
                               );
@@ -564,6 +1041,7 @@ class _AddTransactionPageState extends ConsumerState<AddTransactionPage> {
   @override
   Widget build(BuildContext context) {
     final categoryListState = ref.watch(categoryListProvider);
+    final fundingSourceListState = ref.watch(fundingSourceListProvider);
     final isEditMode = widget.transactionToEdit != null;
 
     categoryListState.whenData((categories) {
@@ -583,6 +1061,48 @@ class _AddTransactionPageState extends ConsumerState<AddTransactionPage> {
               });
           });
         } catch (_) {}
+      }
+    });
+
+    fundingSourceListState.whenData((fundingSources) {
+      final activeSources = fundingSources.where((fs) => fs.isActive).toList();
+      if (isEditMode &&
+          !_isFundingSourceInitialized &&
+          _selectedFundingSource == null) {
+        try {
+          final oldFundingSource = fundingSources.firstWhere(
+            (fs) => fs.id == widget.transactionToEdit!.fundingSourceId,
+          );
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) {
+              setState(() {
+                _selectedFundingSource = oldFundingSource;
+                _isFundingSourceInitialized = true;
+              });
+            }
+          });
+        } catch (_) {
+          if (activeSources.isNotEmpty) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (mounted) {
+                setState(() {
+                  _selectedFundingSource = activeSources.first;
+                  _isFundingSourceInitialized = true;
+                });
+              }
+            });
+          }
+        }
+      } else if (!isEditMode &&
+          _selectedFundingSource == null &&
+          activeSources.isNotEmpty) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && _selectedFundingSource == null) {
+            setState(() {
+              _selectedFundingSource = activeSources.first;
+            });
+          }
+        });
       }
     });
 
@@ -619,6 +1139,10 @@ class _AddTransactionPageState extends ConsumerState<AddTransactionPage> {
                           setState(() {
                             _type = newSelection.first;
                             _selectedCategory = null;
+                            _overflowCategory = null;
+                            _splitMainAmount = null;
+                            _splitOverflowAmount = null;
+                            _useAutoBudgetTransfer = false;
                             _isCategoryInitialized = false;
                           });
                         },
@@ -714,25 +1238,97 @@ class _AddTransactionPageState extends ConsumerState<AddTransactionPage> {
                             const Icon(Icons.category, color: Colors.grey),
                             const SizedBox(width: 12),
                             Expanded(
-                              child: Text(
-                                _selectedCategory?.name ?? 'Pilih Kategori',
-                                style: TextStyle(
-                                  fontSize: 16,
-                                  color: _selectedCategory == null
-                                      ? Colors.grey[700]
-                                      : Colors.black,
-                                ),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(
+                                    _overflowCategory != null
+                                        ? (_useAutoBudgetTransfer
+                                            ? '${_selectedCategory!.name}  (Transfer dari ${_overflowCategory!.name})'
+                                            : '${_selectedCategory!.name}  +  ${_overflowCategory!.name}')
+                                        : (_selectedCategory?.name ??
+                                              'Pilih Kategori'),
+                                    style: TextStyle(
+                                      fontSize: 16,
+                                      color: _selectedCategory == null
+                                          ? Colors.grey[700]
+                                          : Colors.black,
+                                    ),
+                                  ),
+                                  if (_overflowCategory != null &&
+                                      _splitMainAmount != null &&
+                                      _splitOverflowAmount != null) ...[
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      _useAutoBudgetTransfer
+                                          ? 'Utuh ${_formatRupiah(_splitMainAmount! + _splitOverflowAmount!)} (transfer budget ${_formatRupiah(_splitOverflowAmount!)})'
+                                          : '${_formatRupiah(_splitMainAmount!)}  &  ${_formatRupiah(_splitOverflowAmount!)}',
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        color: Colors.grey[600],
+                                      ),
+                                    ),
+                                  ],
+                                ],
                               ),
                             ),
-                            if (_selectedCategory != null)
-                              Icon(
-                                AppIcons.getIcon(_selectedCategory!.icon),
-                                color: Color(_selectedCategory!.color),
-                              ),
+                            if (_selectedCategory != null) ...[
+                              if (_overflowCategory != null) ...[
+                                Icon(
+                                  AppIcons.getIcon(_selectedCategory!.icon),
+                                  color: Color(_selectedCategory!.color),
+                                  size: 20,
+                                ),
+                                const SizedBox(width: 2),
+                                const Icon(
+                                  Icons.add,
+                                  size: 14,
+                                  color: Colors.grey,
+                                ),
+                                const SizedBox(width: 2),
+                                Icon(
+                                  AppIcons.getIcon(_overflowCategory!.icon),
+                                  color: Color(_overflowCategory!.color),
+                                  size: 20,
+                                ),
+                              ] else
+                                Icon(
+                                  AppIcons.getIcon(_selectedCategory!.icon),
+                                  color: Color(_selectedCategory!.color),
+                                ),
+                            ],
                             const Icon(Icons.arrow_drop_down),
                           ],
                         ),
                       ),
+                    ),
+                    const SizedBox(height: 16),
+                    DropdownButtonFormField<FundingSource>(
+                      value: _selectedFundingSource,
+                      decoration: InputDecoration(
+                        labelText: 'Sumber Dana',
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        prefixIcon: const Icon(Icons.account_balance_wallet),
+                      ),
+                      items: (fundingSourceListState.value ?? [])
+                          .where((fs) => fs.isActive)
+                          .map(
+                            (fs) => DropdownMenuItem(
+                              value: fs,
+                              child: Text(fs.name),
+                            ),
+                          )
+                          .toList(),
+                      onChanged: (value) {
+                        setState(() {
+                          _selectedFundingSource = value;
+                        });
+                      },
+                      validator: (value) =>
+                          value == null ? 'Pilih sumber dana' : null,
                     ),
                     const SizedBox(height: 16),
                     InkWell(
